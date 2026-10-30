@@ -20,4 +20,9 @@
     <string name="fj_save">保存</string>
     <string name="fj_discard">放弃</string>
     <string name="fj_saved_toast">路线已保存</string>
+    <string name="route_record_title">正在录制路线</string>
+    <string name="route_record_content">已记录 %1$d 个点 · %2$s · %3$s</string>
+    <string name="route_record_stop">结束录制</string>
+    <string name="route_record_channel_name">路线录制</string>
+    <string name="route_record_env_subtext">已采 %1$d 处环境数据</string>
 </resources>

@@ -9,6 +9,7 @@ import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemComponent
 import com.vincenthzr.locationspoofer.xposed.diagnostics.HookStatus
 import com.vincenthzr.locationspoofer.xposed.utils.XposedHelpers
 import com.vincenthzr.locationspoofer.xposed.utils.CallScope
+import com.vincenthzr.locationspoofer.xposed.utils.RouteEngine
 import com.vincenthzr.locationspoofer.xposed.utils.XposedBridge
 import com.vincenthzr.locationspoofer.xposed.utils.getJitteredAccuracy
 import io.github.libxposed.api.XposedInterface
@@ -227,8 +228,9 @@ internal class ColorOs16LocationDelivery(
         if (!config.optBoolean("active", false)) return null
         val motion = module.getCurrentSpoofedMotion("WGS-84") ?: return null
         val provider = nameField.get(owner) as String
+        val altitude = altitudeOf(config)
         return (SystemHookUtils.buildFakeLocation(
-            loader, provider, motion, config.optDouble("altitude", 25.0), module.getJitteredAccuracy()
+            loader, provider, motion, altitude, module.getJitteredAccuracy()
         ) as? Location)?.also { applySatelliteExtras(it, config) }
     }
 
@@ -237,16 +239,49 @@ internal class ColorOs16LocationDelivery(
         // Deep-copy both Location and extras. Never mutate data shared with another registration.
         val copy = deepCopyResult.invoke(original)
         val locations = resultAsList.invoke(copy) as List<*>
+        val altitude = altitudeOf(config)
         for (item in locations) {
             val location = item as Location
             SystemHookUtils.applyFakeLocationFields(
-                location, motion, config.optDouble("altitude", 25.0), module.getJitteredAccuracy()
+                location, motion, altitude, module.getJitteredAccuracy()
             )
             location.removeMslAltitude()
             location.removeMslAltitudeAccuracy()
             applySatelliteExtras(location, config)
         }
         return copy
+    }
+
+    /**
+     * 模拟海拔：与其它投递路径（[SystemLocationServiceHooker] 的心跳推送 / NMEA / 高德 / 腾讯）保持一致，
+     * 统一走 [RouteEngine.realisticAltitude] —— 基准海拔 ± 随地形起伏 + 随时间缓慢漂移（见 [AltitudeModel]）。
+     *
+     * 这里以前直接取 `config.altitude`（**只有基准值**），于是 ColorOS 16 上：
+     * - "海拔变化范围"（`altitude_variation_m`）完全失效，跑几公里高度一动不动；
+     * - 站定不动与骑行 / 步行之间也体现不出高度差 —— 从轨迹里一眼就能看出高度是编的。
+     * 这是本机（PKR110 / ColorOS 16）唯一没有适配海拔的投递路径。
+     */
+    private fun altitudeOf(config: JSONObject): Double {
+        val altitude = RouteEngine.realisticAltitude(config)
+        logAltitudeOnce(config, altitude)
+        return altitude
+    }
+
+    @Volatile private var lastAltitudeLogAt = 0L
+
+    /** 10 秒最多一条：把"基准 / 变化范围 / 当前实际海拔"打出来，用于确认海拔模拟真的生效 */
+    private fun logAltitudeOnce(config: JSONObject, altitude: Double) {
+        val now = System.currentTimeMillis()
+        if (now - lastAltitudeLogAt < 10_000L) return
+        lastAltitudeLogAt = now
+        XposedBridge.log(
+            "[ColorOS16] altitude=%.1fm base=%.1fm variation=%.1fm".format(
+                java.util.Locale.US,
+                altitude,
+                config.optDouble("altitude", 25.0),
+                config.optDouble("altitude_variation_m", 0.0)
+            )
+        )
     }
 
     private fun applySatelliteExtras(location: Location, config: JSONObject) {

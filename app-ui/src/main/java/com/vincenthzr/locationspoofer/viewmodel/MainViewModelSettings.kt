@@ -45,13 +45,18 @@ internal fun MainViewModel.initialize() {
     }
     viewModelScope.launch(Dispatchers.IO) {
         mergeLegacyRecords()
-        val root = locationRepository.recoverAfterBoot(context)
+        // 启动自检：注入端到底在不在跑模拟由它说了算（不再盲信持久化标志，
+        // 否则重启后一点开 App 就会显示"正在定点模拟"）
+        val recovery = locationRepository.recoverAfterBoot(context)
         // 进程重启后恢复的模拟是定点状态，让运动控制器（悬浮摇杆）接上这个位置
         motionController.syncFromSpoofingStateIfIdle()
 
         // 模拟中恢复模拟坐标；否则（开启了"停留在上次位置"时）恢复上次选定的位置，不再自动跳到真实位置（issue #68）
-        val restoredPosition = when {
-            settingsRepository.isSpoofingActive -> settingsRepository.lastSpoofedLat to settingsRepository.lastSpoofedLng
+        val spoofedLat = recovery.lat ?: settingsRepository.lastSpoofedLat.toDoubleOrNull() ?: 0.0
+        val spoofedLng = recovery.lng ?: settingsRepository.lastSpoofedLng.toDoubleOrNull() ?: 0.0
+        val restoredPosition: Pair<String, String>? = when {
+            recovery.active && (spoofedLat != 0.0 || spoofedLng != 0.0) ->
+                spoofedLat.toString() to spoofedLng.toString()
             settingsRepository.keepLastMapPosition -> settingsRepository.getLastMapPosition()
             else -> null
         }
@@ -59,8 +64,8 @@ internal fun MainViewModel.initialize() {
         _uiState.update {
             it.copy(
                 isInitializing = false,
-                hasRootAccess = root,
-                isSpoofingActive = settingsRepository.isSpoofingActive,
+                hasRootAccess = recovery.hasRoot,
+                isSpoofingActive = recovery.active,
                 latitudeInput = restoredPosition?.first ?: it.latitudeInput,
                 longitudeInput = restoredPosition?.second ?: it.longitudeInput,
                 routePlanStage = RoutePlanStage.IDLE,
@@ -107,6 +112,22 @@ internal fun MainViewModel.initialize() {
                     isLSPosedActive = active,
                     hookedApps = if (active) lsposedManager.getHookedApps(context) else emptyList()
                 )
+            }
+        }
+    }
+
+    // 真实轨迹录制：前台服务上报状态；录制中把地图跟着当前位置走，出错只提示一次
+    viewModelScope.launch {
+        var lastError: String? = null
+        routeRecordController.state.collect { record ->
+            _uiState.update { it.copy(routeRecording = record) }
+            if (record.recording && record.lat != null && record.lng != null) {
+                onRecordingLocation(record.lat!!, record.lng!!)
+            }
+            val error = record.error
+            if (error != null && error != lastError) {
+                lastError = error
+                onRouteRecordError(error)
             }
         }
     }

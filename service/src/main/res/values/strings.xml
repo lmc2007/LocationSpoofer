@@ -20,4 +20,9 @@
     <string name="fj_save">Save</string>
     <string name="fj_discard">Discard</string>
     <string name="fj_saved_toast">Route saved</string>
+    <string name="route_record_title">Recording route</string>
+    <string name="route_record_content">%1$d points · %2$s · %3$s</string>
+    <string name="route_record_stop">Finish</string>
+    <string name="route_record_channel_name">Route Recording</string>
+    <string name="route_record_env_subtext">%1$d environment samples</string>
 </resources>

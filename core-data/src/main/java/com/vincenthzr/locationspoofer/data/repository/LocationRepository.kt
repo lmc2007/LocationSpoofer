@@ -3,6 +3,7 @@ package com.vincenthzr.locationspoofer.data.repository
 import android.content.Context
 import android.location.LocationManager
 import android.os.Build
+import com.vincenthzr.locationspoofer.data.BuildConfig
 import com.vincenthzr.locationspoofer.data.db.SavedRouteDao
 import com.vincenthzr.locationspoofer.data.db.SavedRouteEntity
 import com.vincenthzr.locationspoofer.data.model.RootSetupTestResult
@@ -24,6 +25,12 @@ class LocationRepository(
     private val savedRouteDao: SavedRouteDao,
     private val spoofingServiceController: SpoofingServiceController
 ) {
+    /** 启动自检读系统进程写出的状态报告，无状态，直接按 rootManager 构造即可 */
+    private val hookStatusRepository = HookStatusRepository(rootManager)
+
+    private companion object {
+        const val TAG = "LocationSpoofer"
+    }
     /** 用户在设置里选择的 root 方案；解析失败（脏数据/尚未设置）时退回 AUTO */
     private fun currentRootSolution(): RootSolution =
         try {
@@ -41,34 +48,49 @@ class LocationRepository(
     suspend fun forceStopApps(packages: List<String>) = rootManager.forceStopApps(packages)
 
     /**
-     * 设备重启 / App 更新后的统一自愈入口：恢复 Root 后台运行权限，
-     * 并在模拟定位此前处于开启状态时重新调用 startSpoofing() 发布完整配置。
-     * 供 BootCompletedReceiver 和 MainViewModel.initialize() 共同复用，
-     * 避免这段逻辑两处各写一份。
+     * 设备重启 / App 进程重新启动后的统一入口：恢复 Root 后台运行权限，并**探测注入端当前状态**。
+     *
+     * 这里刻意**不再**"只要上次在模拟就自动重新开始模拟"：那个行为有两处硬伤，
+     * 1) 重启后 App 的持久化标志仍是 true，一点开就显示"正在定点模拟"，可实际上什么都没跑；
+     * 2) 它会拿着旧坐标把模拟真正复活，用户完全没要求。
+     *
+     * 现在的规则是"以注入端为准"（见 [HookStatusRepository.probeSession]）：
+     * - 注入端**确实还在跑** → 保持会话（App 被划掉/被回收，但模拟没停），恢复坐标供界面显示；
+     * - 注入端**没在跑** → 清掉持久化标志，并显式下发一次停止把残留快照作废。
+     *
+     * 作用域（scoped）方案里模拟发生在目标 App 进程内部、系统进程不写状态报告，探测没有意义，
+     * 此时沿用持久化标志（与旧版行为一致）。
      */
-    suspend fun recoverAfterBoot(context: Context): Boolean {
+    suspend fun recoverAfterBoot(context: Context): SessionRecovery {
         val hasRoot = rootManager.checkRootAccess(currentRootSolution())
 
-        if (settingsManager.isSpoofingActive) {
-            val lastLat = settingsManager.lastSpoofedLat.toDoubleOrNull() ?: 0.0
-            val lastLng = settingsManager.lastSpoofedLng.toDoubleOrNull() ?: 0.0
-            if (lastLat != 0.0 && lastLng != 0.0) {
-                startSpoofing(
-                    context, lastLat, lastLng,
-                    "STILL", 0f, System.currentTimeMillis(),
-                    emptyList(), false,
-                    settingsManager.getAppCoordinateSystems(),
-                    mockWifi = settingsManager.mockWifi,
-                    mockCell = settingsManager.mockCell,
-                    mockBluetooth = settingsManager.mockBluetooth,
-                    enableJitter = settingsManager.enableJitter
-                )
-            }
-        } else if (spoofingServiceController.isRunning) {
-            stopSpoofing(context)
+        if (!BuildConfig.GLOBAL_SCHEME) {
+            return SessionRecovery(hasRoot, settingsManager.isSpoofingActive)
         }
 
-        return hasRoot
+        val probe = hookStatusRepository.probeSession()
+        if (probe.isActive) {
+            settingsManager.isSpoofingActive = true
+            SpoofingState.isActive = true
+            probe.lat?.let {
+                settingsManager.lastSpoofedLat = it.toString()
+                SpoofingState.latitude = it
+            }
+            probe.lng?.let {
+                settingsManager.lastSpoofedLng = it.toString()
+                SpoofingState.longitude = it
+            }
+            android.util.Log.i(TAG, "Startup probe: 注入端仍在模拟（mode=${probe.mode}）")
+            return SessionRecovery(hasRoot, true, probe.lat, probe.lng)
+        }
+
+        settingsManager.isSpoofingActive = false
+        SpoofingState.isActive = false
+        // 显式下发一次停止：把上一次运行 / 上一次开机残留在框架远程偏好里的 active 快照一并作废
+        configManager.publishStopBlocking("startup_not_running")
+        if (spoofingServiceController.isRunning) spoofingServiceController.stop(context)
+        android.util.Log.i(TAG, "Startup probe: 注入端未在模拟（${probe.state}），保持停止")
+        return SessionRecovery(hasRoot, false)
     }
 
     fun isModuleActive(): Boolean = lsposedManager.isModuleActive()
@@ -332,3 +354,17 @@ class LocationRepository(
         savedRouteDao.deleteSavedRoute(route)
     }
 }
+
+/**
+ * [LocationRepository.recoverAfterBoot] 的结果：界面据此决定"启动时该显示成什么状态"。
+ *
+ * [active] 来自对注入端的探测，不是 App 自己的持久化记忆 —— 这是修掉
+ * "每次开机打开 App 都显示正在定点模拟"的关键。
+ */
+data class SessionRecovery(
+    val hasRoot: Boolean,
+    val active: Boolean,
+    /** 注入端上报的模拟坐标；[active] 为 false 时为 null */
+    val lat: Double? = null,
+    val lng: Double? = null
+)
