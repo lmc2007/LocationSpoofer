@@ -197,6 +197,15 @@ fun ScannerMapCard(
                     stringResource(R.string.view_heatmap_start_scan)
                 }
                 Text(statusText, color = AppColors.textSecondary(isDark), fontSize = 12.sp)
+                // 光看卡片标题"采集本地数据"很容易以为"录路线"也得从这里走。实际上录一条路线
+                // 已经会顺手采沿途环境，所以把两者的分工写在入口上 —— 免得绕进来才发现
+                // 路线采集还要求先在地图上画折线。
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    stringResource(R.string.env_map_scan_hint),
+                    color = AppColors.textSecondary(isDark).copy(alpha = 0.75f),
+                    fontSize = 11.5.sp
+                )
             }
             if (uiState.isContinuousScanning) {
                 Box(

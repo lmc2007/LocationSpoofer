@@ -95,6 +95,36 @@ object HookStatus {
         scheduleWrite()
     }
 
+    // ---- 会话状态（App 的"启动自检"据此判断注入端到底在不在跑模拟）----
+    //
+    // 这是唯一的真相来源：不再依赖 App 侧的持久化标志（那个标志在重启后仍然是 true，
+    // 会让 App 一打开就显示"正在定点模拟"），也不依赖任何心跳推断。
+
+    @Volatile private var sessionActive = false
+    @Volatile private var sessionStart = 0L
+    @Volatile private var sessionMode = ""
+    @Volatile private var sessionLat = 0.0
+    @Volatile private var sessionLng = 0.0
+
+    /**
+     * 记录当前会话状态并落盘。由配置接收线程在每次收到新快照时调用。
+     *
+     * 只有 `active / start_timestamp / mode` 变化才触发写盘：路线模拟时 App 会高频重发快照，
+     * 位置坐标每次都变，不该让状态报告跟着高频落盘（坐标只在下次写盘时顺手带上）。
+     */
+    fun session(config: JSONObject?) {
+        val active = config?.optBoolean("active", false) == true
+        val start = if (active) config?.optLong("start_timestamp", 0L) ?: 0L else 0L
+        val mode = if (active) config?.optString("sim_mode", "") ?: "" else ""
+        sessionLat = config?.optDouble("lat", 0.0) ?: 0.0
+        sessionLng = config?.optDouble("lng", 0.0) ?: 0.0
+        if (sessionActive == active && sessionStart == start && sessionMode == mode) return
+        sessionActive = active
+        sessionStart = start
+        sessionMode = mode
+        scheduleWrite()
+    }
+
     @Synchronized private fun scheduleWrite() {
         if (closed || process == null) return
         if (!writePending.compareAndSet(false, true)) return
@@ -155,6 +185,14 @@ object HookStatus {
                 put("manual", VendorRegistry.isManualOverride)
             })
             configPath?.let { put("config", JSONObject().put("path", it).put("modified", configModified)) }
+            // App 的启动自检读这个字段：active=true 才算"注入端真的在跑模拟"
+            put("session", JSONObject().apply {
+                put("active", sessionActive)
+                put("start_timestamp", sessionStart)
+                put("mode", sessionMode)
+                put("lat", sessionLat)
+                put("lng", sessionLng)
+            })
             put("system", profile.systemLabel)
             put("model", profile.model)
             put("components", components)

@@ -13,16 +13,21 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import com.vincenthzr.locationspoofer.utils.ConfigManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import org.koin.core.component.KoinComponent
+import org.koin.core.component.inject
 
-class SpoofingService : Service() {
+class SpoofingService : Service(), KoinComponent {
 
     private lateinit var locationManager: LocationManager
     private var wakeLock: PowerManager.WakeLock? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val configManager: ConfigManager by inject()
 
     companion object {
         const val ACTION_START = "ACTION_START"
@@ -133,6 +138,10 @@ class SpoofingService : Service() {
 
     private fun stopSpoofing() {
         isRunning = false
+        // 唯一的停机入口（UI 点停止 / 导出的控制广播）：同步、阻塞地发布 active=false。
+        // 这一步**不能**放进协程 —— 停止是最容易因为"进程比协程先死"而永久丢失的动作。
+        runCatching { configManager.publishStopBlocking("service_stop") }
+            .onFailure { it.printStackTrace() }
         releaseWakeLock()
         cleanupLegacyTestProviders()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -173,13 +182,16 @@ class SpoofingService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        // 用户在多任务卡片划掉 Activity 时，如果正在模拟，继续在后台保持运行
-        if (isRunning) {
-            acquireWakeLock()
-        }
+        // 用户在多任务卡片划掉 Activity 时，模拟继续在后台跑
+        //（清单里已声明 android:stopWithTask="false"，所以服务确实能活下来）。
+        if (isRunning) acquireWakeLock()
     }
 
     override fun onDestroy() {
+        // 关键：「关闭 App」不等于「停止模拟」。
+        // 划掉任务卡 / 进程被系统回收时**不发布** active=false，模拟继续在注入端跑；
+        // 用户下次打开 App 会通过启动自检看到"正在模拟"，要停就点一次停止。
+        // 停机只走 stopSpoofing()（显式停止）这一条路。
         super.onDestroy()
         isRunning = false
         releaseWakeLock()

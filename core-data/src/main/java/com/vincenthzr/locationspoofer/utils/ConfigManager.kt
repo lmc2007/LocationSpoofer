@@ -100,6 +100,8 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
             put("route_distance_offset", SpoofingState.routeDistanceOffset)
             putPersistentSettings(this)
         }
+        // 一次新的 active=true 发布代表会话重新开始，解除上一次停止留下的单向闸门
+        sessionTerminated = !active
         write(json)
     }
 
@@ -214,6 +216,7 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
     private val writeMutex = Mutex()
 
     private val transportPrefs = context.getSharedPreferences("framework_config_state", Context.MODE_PRIVATE)
+
     private val publisher = FrameworkConfigPublisher()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -221,14 +224,31 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
     private var lastJson: JSONObject? = transportPrefs.getString("desired_config", null)?.let {
         runCatching { JSONObject(it) }.getOrNull()
     }
-    @Volatile private var publicationPending = lastJson != null
+
+    /**
+     * 这份快照是不是**本进程**写出来的。
+     *
+     * 从磁盘恢复的旧快照（上一次运行 / 上一次开机留下的 `active=true`）**绝不自动重发**：
+     * 重发会带上新的发布时间，让注入端把它当成"刚下发的新会话"照单全收 —— 那正是
+     * "每次开机打开 App 就显示正在定点模拟"的第二个来源。只有用户在本进程里真的点了开始
+     * （或停止），才允许发布。
+     */
+    @Volatile private var ownedByThisProcess = false
+    @Volatile private var publicationPending = false
     private var nextCleanupAttemptAt = 0L
+
+    /**
+     * 停止是**单向**的：一旦本次会话被显式停止（UI 点停止 / 导出的控制广播 /
+     * 启动自检发现注入端没在跑），在这个标志被下一次 `active=true` 的发布清掉之前，
+     * 任何迟到的写入都不允许再把会话复活。避免"停止请求与在途写入互相乱序"。
+     */
+    @Volatile private var sessionTerminated = false
 
     init {
         // StateFlow delivers an already-connected service too, so initialization order is harmless.
         scope.launch {
             XposedModuleStatus.service.collect { service ->
-                if (service != null) writeMutex.withLock {
+                if (service != null && ownedByThisProcess) writeMutex.withLock {
                     publisher.onReconnect()
                     lastJson?.let { publishLocked(it, service) }
                 }
@@ -237,7 +257,7 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
         scope.launch {
             while (isActive) {
                 delay(3_000)
-                if (publicationPending) writeMutex.withLock {
+                if (publicationPending && ownedByThisProcess) writeMutex.withLock {
                     val service = XposedModuleStatus.mService
                     if (publicationPending && service != null) lastJson?.let {
                         publishLocked(it, service, notifyFailure = false)
@@ -249,14 +269,55 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
 
     private suspend fun write(json: JSONObject): Boolean = writeMutex.withLock { writeLocked(json) }
 
+    /**
+     * **同步**发布一次 `active=false`。这是**唯一**的停机入口，只在用户显式停止
+     * （UI 点停止 / 导出的控制广播）以及"启动自检发现注入端并没有在跑"时调用。
+     *
+     * 刻意**不挂在 `Service.onDestroy()` 上**：关闭 App（划掉任务卡 / 进程被系统回收）时
+     * 模拟要继续跑，用户下次打开 App 时用启动自检看到它、再手动停。
+     *
+     * 不依赖任何 CoroutineScope —— "停下来"这个动作最容易被"进程比协程先死"吃掉。
+     */
+    fun publishStopBlocking(reason: String): Boolean {
+        sessionTerminated = true
+        val base = lastJson
+        val json = if (base != null) JSONObject(base.toString()) else JSONObject()
+        json.put("active", false)
+        json.put("session_stop_reason", reason)
+        json.put("session_stop_at", System.currentTimeMillis())
+        val saved = runCatching {
+            transportPrefs.edit().putString("desired_config", json.toString()).commit()
+        }.getOrDefault(false)
+        lastJson = json
+        ownedByThisProcess = true
+        val service = XposedModuleStatus.mService
+        val published = try {
+            if (service == null) false else publishLocked(json, service)
+        } catch (t: Throwable) {
+            android.util.Log.e("LocationSpoofer", "Stop publication failed reason=$reason", t)
+            false
+        }
+        android.util.Log.i(
+            "LocationSpoofer",
+            "Stop requested reason=$reason saved=$saved published=$published"
+        )
+        return saved && published
+    }
+
     private fun writeLocked(json: JSONObject): Boolean {
         // Remember the desired state even if a stop/pause happens while the service is disconnected.
         // Reconnection must never replay an older active session over a newer stop request.
+        if (sessionTerminated && json.optBoolean("active", false)) {
+            android.util.Log.w("LocationSpoofer", "Ignored late active=true publish after stop")
+            return false
+        }
         if (!transportPrefs.edit().putString("desired_config", json.toString()).commit()) {
             _writeFailures.tryEmit(Unit)
             return false
         }
         lastJson = json
+        // 本进程真的写了这份快照 ⇒ 允许后续重连/重试时重发它
+        ownedByThisProcess = true
         publicationPending = true
         val service = XposedModuleStatus.mService
         if (service == null) {
@@ -272,6 +333,8 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
         service: io.github.libxposed.service.XposedService,
         notifyFailure: Boolean = true
     ): Boolean {
+        // 与 writeLocked 同一道单向闸门：重连/重试路径也不允许把已停止的会话复活
+        if (sessionTerminated && json.optBoolean("active", false)) return false
         return try {
             val prefs = service.getRemotePreferences(FrameworkConfigChannel.GROUP)
             publisher.publish(json.toString(), object : FrameworkConfigStore {

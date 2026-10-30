@@ -217,6 +217,10 @@ class LocationHooker : XposedModule() {
 
     override fun onHotReloaded(param: XposedModuleInterface.HotReloadedParam) {
         val state = param.savedInstanceState as? Map<*, *>
+        // 框架明确告诉我们"这是热重载出来的新一代"：本进程里已经有旧一代的原生库了，
+        // 这一代绝不能再 loadLibrary（会映射出第二个 ShadowHook 并把 system_server 打崩，
+        // 见 NativeLibGuard 里的 tombstone）。原生通道等进程重启后自然恢复。
+        NativeLibGuard.markHotReloaded()
         reinstallAfterHotReload(
             state = state?.get("host"),
             // First upgrade from older versions has no saved state. Recover the already-running
@@ -285,6 +289,14 @@ class LocationHooker : XposedModule() {
         // 系统进程同样需要覆盖（android进程持有LocationManagerService）
         val SYSTEM_PACKAGES = setOf("android", "system", "com.android.phone")
         internal const val VERBOSE_CELL_BUILD_LOGS = false
+
+        /**
+         * 判定"模块是开机后首次加载"的 uptime 窗口。
+         *
+         * system_server 在开机后几十秒内就会被 LSPosed 注入，而热重载（用户切模块开关、App 更新）
+         * 必然发生在开机很久之后，5 分钟的窗口足够区分两者。
+         */
+        internal const val COLD_BOOT_WINDOW_MS = 5 * 60_000L
 
         fun hasTypeByName(clazz: Class<*>?, typeName: String): Boolean {
             if (clazz == null) return false
@@ -575,6 +587,46 @@ class LocationHooker : XposedModule() {
     @Volatile
     internal var lastConfig: JSONObject? = null
 
+    /**
+     * 模块（注入进程）本次加载的时刻。
+     *
+     * 用途：开机后 system_server 首次加载模块时，框架的远程偏好里**仍然留着上一次开机发布的
+     * 快照**（LSPosed 会持久化）。不加处理的话，设备重启后 system_server 一上来就按旧快照继续
+     * 模拟 —— 表现就是"每次开机打开 App 都显示正在定点模拟"。
+     * 因此只在"开机后不久加载"这一前提下，丢弃发布时间早于本次加载的 active 快照。
+     * 热重载（模块开关切换 / App 更新）发生在开机很久之后，不受影响，会话得以延续。
+     */
+    private val moduleLoadWallMs = System.currentTimeMillis()
+    private val moduleLoadUptimeMs = android.os.SystemClock.elapsedRealtime()
+    private val loadedOnColdBoot = moduleLoadUptimeMs <= COLD_BOOT_WINDOW_MS
+    @Volatile private var staleBootDropLogged = false
+
+    /**
+     * 采纳一份框架快照，返回本进程真正要用的配置。
+     *
+     * 唯一的改写场景：开机后首次加载时丢弃上一次开机遗留的 active 快照（见上面的字段说明）。
+     * 其余情况原样采纳 —— 注入端**不再自行判断 App 是否还活着**（心跳看护已整体删除，
+     * 那个判断在真机上反复误杀活着的会话）。
+     */
+    private fun adoptSnapshot(snapshot: FrameworkConfigSnapshot): JSONObject {
+        val config = normalizeConfig(snapshot.config)
+        val stale = BootSessionGate.shouldDropStaleSession(
+            publishedAt = snapshot.publishedAt,
+            moduleLoadWallMs = moduleLoadWallMs,
+            loadedOnColdBoot = loadedOnColdBoot,
+            configActive = config.optBoolean("active", false)
+        )
+        if (!stale) return config
+        if (!staleBootDropLogged) {
+            staleBootDropLogged = true
+            XposedBridge.log(
+                "[Session] 丢弃上一次开机的模拟快照（published_at=${snapshot.publishedAt} " +
+                    "moduleLoad=$moduleLoadWallMs，本次开机尚未开始模拟）"
+            )
+        }
+        return JSONObject(config.toString()).apply { put("active", false) }
+    }
+
     @Volatile
     internal var lastOpenCellConfigLogKey: String? = null
 
@@ -593,8 +645,11 @@ class LocationHooker : XposedModule() {
                     .bufferedReader(Charsets.UTF_8).use { it.readText() }
             },
             onConfig = { snapshot ->
-                val config = normalizeConfig(snapshot.config)
+                val config = adoptSnapshot(snapshot)
                 lastConfig = config
+                // 把"注入端此刻到底在不在模拟"写进状态报告：App 启动时用 root 读它，
+                // 代替"盲信持久化标志"（那正是"每次开机打开 App 都显示正在定点模拟"的来源）
+                HookStatus.session(config)
                 HookStatus.configLoaded(snapshot.source, snapshot.publishedAt)
                 logOpenCellConfigLoaded(snapshot.source, config)
             },

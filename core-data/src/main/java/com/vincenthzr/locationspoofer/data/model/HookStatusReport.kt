@@ -16,8 +16,26 @@ data class HookStatusReport(
     val configPath: String,
     val configModified: Long,
     val components: List<Component>,
-    val errors: List<String>
+    val errors: List<String>,
+    /**
+     * 注入端当前的会话状态。旧版报告里没有这个字段，此时为 null（调用方按"没在跑"处理）。
+     * 字段说明见 xposed 模块的 `diagnostics/HookStatus.session`。
+     */
+    val session: Session? = null
 ) {
+    /**
+     * 注入端（system_server）此刻是否**真的**在跑模拟。
+     *
+     * 这是 App 启动自检唯一的依据：不再相信 App 侧那个重启后依然为 true 的持久化标志，
+     * 也不做任何心跳推断（那套判断在真机上反复误杀活着的会话，已删除）。
+     */
+    data class Session(
+        val active: Boolean,
+        val startTimestamp: Long,
+        val mode: String,
+        val lat: Double,
+        val lng: Double
+    )
     enum class State {
         /**
          * 找到了类并挂上了方法。个别方法名 ×0 是正常的：Hook 代码为兼容不同 Android 版本会同时列出新旧方法名，
@@ -81,7 +99,16 @@ data class HookStatusReport(
                         methods = methods?.keys()?.asSequence()?.associateWith { methods.optInt(it) }.orEmpty()
                     )
                 },
-                errors = (0 until (errors?.length() ?: 0)).map { errors!!.getString(it) }
+                errors = (0 until (errors?.length() ?: 0)).map { errors!!.getString(it) },
+                session = json.optJSONObject("session")?.let { s ->
+                    Session(
+                        active = s.optBoolean("active"),
+                        startTimestamp = s.optLong("start_timestamp"),
+                        mode = s.optString("mode"),
+                        lat = s.optDouble("lat"),
+                        lng = s.optDouble("lng")
+                    )
+                }
             )
         } catch (_: Exception) {
             null

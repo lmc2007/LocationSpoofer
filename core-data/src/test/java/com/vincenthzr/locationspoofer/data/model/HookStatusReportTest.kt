@@ -45,4 +45,34 @@ class HookStatusReportTest {
         assertNull(HookStatusReport.parse("SUCCESS"))
         assertNull(HookStatusReport.parse(""))
     }
+
+    @Test
+    fun `parses the session block used by the startup probe`() {
+        val withSession = """
+            {"process":"SYSTEM_SERVER","updated_at":5000,
+             "session":{"active":true,"start_timestamp":1791885377605,"mode":"ROUTE",
+                        "lat":39.9087,"lng":116.3975},
+             "components":[],"errors":[]}
+        """.trimIndent()
+        val session = HookStatusReport.parse(withSession)!!.session!!
+        assertTrue(session.active)
+        assertEquals(1791885377605L, session.startTimestamp)
+        assertEquals("ROUTE", session.mode)
+        assertEquals(39.9087, session.lat, 1e-6)
+        assertEquals(116.3975, session.lng, 1e-6)
+    }
+
+    @Test
+    fun `reports without a session block parse as null`() {
+        // 旧版报告：启动自检必须能容忍（按"没在跑"处理），不能崩
+        assertNull(HookStatusReport.parse(sample)!!.session)
+    }
+
+    @Test
+    fun `a report written before this boot counts as nothing running`() {
+        val report = HookStatusReport.parse(sample)!!
+        val bootTime = 10_000L
+        assertTrue(report.isStale(bootTime))
+        assertEquals(false, report.session?.active ?: false)
+    }
 }

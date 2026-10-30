@@ -5,7 +5,12 @@ import com.vincenthzr.locationspoofer.utils.FrameworkConfigChannel
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** All framework access and JSON decoding happen outside the hooked call path. */
+/**
+ * All framework access and JSON decoding happen outside the hooked call path.
+ *
+ * 这里只负责把最新快照交给调用方；会话活性**不再**由任一端自行推断（心跳看护已删除），
+ * 而是由 App 启动时通过 HookStatus 报告里的 `session` 字段探测注入端的真实状态。
+ */
 internal class FrameworkConfigReceiver(
     private val getPreferences: () -> SharedPreferences,
     private val readFile: (String) -> String,
