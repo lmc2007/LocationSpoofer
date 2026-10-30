@@ -1,3 +1,8 @@
+本仓库仅适配更新work/pkr110-native 一加ace5pro全局模拟分支
+
+
+
+
 <div align="center">
 
 <h1>LocationSpoofer</h1>
