@@ -5,6 +5,8 @@ import android.hardware.SensorManager
 import android.os.Build
 import android.os.SystemClock
 import com.vincenthzr.locationspoofer.xposed.LocationHooker
+import com.vincenthzr.locationspoofer.xposed.diagnostics.HookStatus
+import com.vincenthzr.locationspoofer.xposed.utils.NativeLibGuard
 import com.vincenthzr.locationspoofer.xposed.utils.RouteEngine
 import com.vincenthzr.locationspoofer.xposed.utils.XposedBridge
 import java.util.concurrent.Executors
@@ -40,6 +42,7 @@ internal class SystemStepHooker(private val module: LocationHooker) : AutoClosea
 
     private var nativeLoaded = false
     private var ready = false
+    private var nativeSkippedLogged = false
     private var lastInitAttempt = 0L
     private var allowed = IntArray(0)
     private var lastTargets = 0L
@@ -70,6 +73,30 @@ internal class SystemStepHooker(private val module: LocationHooker) : AutoClosea
         val now = SystemClock.elapsedRealtime()
         if (now - lastInitAttempt < 10_000L) return false
         lastInitAttempt = now
+
+        // 热重载保护：进程里已经有另一份模块原生库（上一代从旧 APK 路径映射的），
+        // 再 loadLibrary 会从新路径再映射一份 → 两个 ShadowHook 实例互相套娃成无限递归，
+        // 直接把 system_server 打崩（真机 tombstone：512 帧栈溢出）。详见 [NativeLibGuard]。
+        // 代价就是"更新模块后需要重启进程，原生步频才恢复"，这是可接受的取舍。
+        if (NativeLibGuard.nativeSuppressed()) {
+            if (!nativeSkippedLogged) {
+                nativeSkippedLogged = true
+                log(
+                    "步频原生通道跳过：进程里已有一份模块原生库（模块刚更新 / 热重载），**重启手机后自动恢复**"
+                )
+                // 也写进 App 能看到的"部署异常"列表：这个状态以前只出现在 LSPosed 日志里，
+                // 用户侧表现是"模拟一会儿步频和加速度就没反应了"，却查不到原因。
+                HookStatus.error(
+                    "NativeSensors",
+                    IllegalStateException(
+                        "步频原生通道被跳过：进程里已有一份 ShadowHook（模块刚热重载）。" +
+                            "重复加载会映射出第二份 ShadowHook 并让 system_server 栈溢出崩溃，故本次不加载；" +
+                            "重启手机（或重启 system_server）后自动恢复。"
+                    )
+                )
+            }
+            return false
+        }
 
         val context = SystemHookUtils.getSystemContext() ?: return false
         val manager = context.getSystemService(SensorManager::class.java) ?: return false
@@ -137,8 +164,25 @@ internal class SystemStepHooker(private val module: LocationHooker) : AutoClosea
 
         if (elapsed - lastLog >= 10_000L) {
             val stats = SystemStepNative.stats()
-            log("active=$enabled targets=${allowed.contentToString()} total=$total emittedNow=${timestamps.size} " +
-                "connections=${stats.getOrElse(1) { -1 }} submitted=${stats.getOrElse(2) { -1 }} suppressed=${stats.getOrElse(3) { -1 }}")
+            // 距离 / 步数一起打：用"模拟里程"而不是"墙钟时长"判断步数是否合理
+            // （漂移的会话表现为 里程很小但步数很大，或像本期事故那样两者都随时间无限增长）
+            val session = config.optLong("start_timestamp", 0L)
+            val elapsedSec = if (session > 0L) ((wallMs - session).coerceAtLeast(0L)) / 1000.0 else 0.0
+            val travelledM = SystemMotionGait.realismSession(config)
+                .distance(motion.speed.toDouble().takeIf { it.isFinite() } ?: 0.0, elapsedSec) +
+                config.optDouble("route_distance_offset", 0.0).coerceAtLeast(0.0)
+            val stride = if (total > 0L) travelledM / total else 0.0
+            log(
+                "active=$enabled targets=${allowed.contentToString()} total=$total emittedNow=${timestamps.size} " +
+                    "dist=${"%.0f".format(travelledM)}m session=${"%.0f".format(elapsedSec)}s " +
+                    "stride=${"%.3f".format(stride)}m " +
+                    "connections=${stats.getOrElse(1) { -1 }} submitted=${stats.getOrElse(2) { -1 }} " +
+                    "suppressed=${stats.getOrElse(3) { -1 }} rateLimited=${stats.getOrElse(4) { -1 }}"
+            )
+            // 会话漂移告警：里程与步数长期只涨不停，或步幅离谱，说明这个会话很可能已经脱离 App 控制
+            if (enabled && elapsedSec > 2 * 3600.0 && total > 12000L) {
+                log("WARNING 会话已连续模拟 ${"%.1f".format(elapsedSec / 3600.0)}h / ${total} 步 —— 请确认 App 会话仍然存在")
+            }
             lastLog = elapsed
         }
     }

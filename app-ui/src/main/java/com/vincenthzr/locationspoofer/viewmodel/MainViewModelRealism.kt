@@ -18,6 +18,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 // 运动真实度设置（issue #67 / #68）：随机强度、速度浮动范围、个人步态录制
 
@@ -40,7 +41,16 @@ internal fun MainViewModel.setUseGaitTemplate(enabled: Boolean) {
 internal fun MainViewModel.deleteGaitTemplate() {
     settingsRepository.gaitTemplate = ""
     settingsRepository.useGaitTemplate = false
-    _uiState.update { it.copy(gaitTemplateCadence = null, gaitTemplateStrides = 0, useGaitTemplate = false) }
+    _uiState.update {
+        it.copy(
+            gaitTemplateCadence = null,
+            gaitTemplateStrides = 0,
+            gaitTemplateHasGyro = false,
+            gaitTemplateSampleHz = 0.0,
+            gaitTemplateDurationSec = 0.0,
+            useGaitTemplate = false
+        )
+    }
 }
 
 internal fun MainViewModel.setKeepLastMapPosition(enabled: Boolean) {
@@ -51,7 +61,13 @@ internal fun MainViewModel.setKeepLastMapPosition(enabled: Boolean) {
 private const val GAIT_COUNTDOWN_SEC = 5
 private const val GAIT_RECORD_SEC = 20
 
-/** 倒计时后录制一段走路时的加速度计数据，提取成个人步态模板；手机放进口袋后看不到屏幕，开始和结束都震动提示 */
+/**
+ * 倒计时后录制一段走路/跑步时的**多路传感器**数据（三轴加速度计 + 三轴陀螺仪 + 系统计步器），
+ * 提取成个人步态模板；手机放进口袋后看不到屏幕，开始和结束都震动提示。
+ *
+ * 陀螺仪是可选通道：没有陀螺仪、或录到的时长不够，就只保存加速度计曲线，
+ * 回放时陀螺仪保持系统原值（不伪造总比伪造错的好）。
+ */
 internal fun MainViewModel.startGaitRecording() {
     if (gaitRecordingJob?.isActive == true) return
     gaitRecordingJob = viewModelScope.launch {
@@ -60,27 +76,35 @@ internal fun MainViewModel.startGaitRecording() {
             delay(1000)
         }
         vibrate(context, 300)
-        val samples = recordAccelerometer(context, GAIT_RECORD_SEC) { progress ->
+        val recorded = recordGaitSensors(context, GAIT_RECORD_SEC) { progress ->
             _uiState.update { it.copy(gaitRecording = GaitRecordingState.Recording(progress)) }
         }
         vibrate(context, 600)
 
         _uiState.update { it.copy(gaitRecording = GaitRecordingState.Processing) }
-        when (val result = withContext(Dispatchers.Default) { GaitTemplate.extract(samples) }) {
+        val extraction = withContext(Dispatchers.Default) {
+            GaitTemplate.extract(recorded.accel, recorded.gyro, recorded.measuredCadenceSpm)
+        }
+        when (extraction) {
             is GaitTemplate.Extraction.Success -> {
-                settingsRepository.gaitTemplate = result.template.encode()
+                val template = extraction.template
+                settingsRepository.gaitTemplate = template.encode()
                 settingsRepository.useGaitTemplate = true
                 _uiState.update {
                     it.copy(
                         gaitRecording = GaitRecordingState.Idle,
-                        gaitTemplateCadence = result.template.cadenceSpm,
-                        gaitTemplateStrides = result.template.strideCount,
+                        gaitTemplateCadence = template.cadenceSpm,
+                        gaitTemplateStrides = template.strideCount,
+                        gaitTemplateHasGyro = template.hasGyro,
+                        gaitTemplateSampleHz = extraction.stats.sampleHz,
+                        gaitTemplateDurationSec = extraction.stats.durationSec,
                         useGaitTemplate = true
                     )
                 }
             }
+
             is GaitTemplate.Extraction.Failure -> _uiState.update {
-                it.copy(gaitRecording = GaitRecordingState.Failed(result.reason))
+                it.copy(gaitRecording = GaitRecordingState.Failed(extraction.reason))
             }
         }
     }
@@ -96,24 +120,47 @@ internal fun MainViewModel.dismissGaitRecordingResult() {
     _uiState.update { it.copy(gaitRecording = GaitRecordingState.Idle) }
 }
 
-private suspend fun recordAccelerometer(
+private suspend fun recordGaitSensors(
     context: Context,
     seconds: Int,
     onProgress: (Float) -> Unit
-): List<AccelSample> {
+): RecordedGait {
     val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-    val accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return emptyList()
-    val samples = ArrayList<AccelSample>()
+    val accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    val gyroscope = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+    val stepCounter = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
+    if (accelerometer == null) return RecordedGait(emptyList(), emptyList(), null)
+
+    val accel = ArrayList<AccelSample>()
+    val gyro = ArrayList<AccelSample>()
+    var firstCounter: Float? = null
+    var lastCounter: Float? = null
+
     val listener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
-            synchronized(samples) {
-                samples += AccelSample(event.timestamp, event.values[0], event.values[1], event.values[2])
+            when (event.sensor.type) {
+                Sensor.TYPE_ACCELEROMETER -> synchronized(accel) {
+                    accel += AccelSample(event.timestamp, event.values[0], event.values[1], event.values[2])
+                }
+
+                Sensor.TYPE_GYROSCOPE -> synchronized(gyro) {
+                    gyro += AccelSample(event.timestamp, event.values[0], event.values[1], event.values[2])
+                }
+
+                Sensor.TYPE_STEP_COUNTER -> if (event.values.isNotEmpty()) {
+                    // 自开机累计值，取首尾差就是这段录制的真实步数
+                    if (firstCounter == null) firstCounter = event.values[0]
+                    lastCounter = event.values[0]
+                }
             }
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     }
-    sensorManager.registerListener(listener, accelerometer, SensorManager.SENSOR_DELAY_GAME)
+
+    listOfNotNull(accelerometer, gyroscope, stepCounter).forEach {
+        sensorManager.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME)
+    }
     try {
         val totalMs = seconds * 1000L
         var elapsed = 0L
@@ -126,8 +173,27 @@ private suspend fun recordAccelerometer(
     } finally {
         sensorManager.unregisterListener(listener)
     }
-    return synchronized(samples) { samples.toList() }
+
+    // 用系统计步器的首尾差反推真实步频，比自相关估计更可信；没有计步器时交给 extract() 自己估
+    val measuredCadence = firstCounter?.let { first ->
+        lastCounter?.let { last ->
+            val steps = last - first
+            if (steps > 0f) (steps / seconds * 60.0).roundToInt() else null
+        }
+    }
+    return RecordedGait(
+        accel = synchronized(accel) { accel.toList() },
+        gyro = synchronized(gyro) { gyro.toList() },
+        measuredCadenceSpm = measuredCadence
+    )
 }
+
+/** 一次步态录制的原始结果：三条通道 + 系统计步器给出的真实步频 */
+private data class RecordedGait(
+    val accel: List<AccelSample>,
+    val gyro: List<AccelSample>,
+    val measuredCadenceSpm: Int?
+)
 
 private fun vibrate(context: Context, millis: Long) {
     try {

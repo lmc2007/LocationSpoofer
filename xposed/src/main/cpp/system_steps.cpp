@@ -11,6 +11,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <initializer_list>
+#include <utility>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -60,6 +62,10 @@ struct Connection {
     bool announceCounter = true;
     bool wasActive = false;
     int pendingRegistrations = 0;
+    // [PKR110 适配] 生理速率闸：任何相位跳变（换会话、配置重发、时钟回拨）都不允许被
+    // 宿主当成真实步——真人在快跑上限也只有 ~3.3 步/秒，这里留到 4 步/秒。
+    int64_t rateWindowNs = 0;
+    int stepsInWindow = 0;
 
     Connection(void* p, int u) : object(p), base(refBase(p)), uid(u), registeredNs(nowNs()) {
         weak = base ? createWeak(base, this) : nullptr;
@@ -78,6 +84,11 @@ static bool enabled = false;
 static int64_t deadlineNs = 0;
 static uint64_t emitted = 0;
 static uint64_t suppressed = 0;
+static uint64_t rateLimited = 0;
+// 生理速率上限（步/秒）：真人快跑约 3.3，这里给到 4 作为"绝不允许超过"的硬闸
+static constexpr int kMaxStepsPerSecond = 4;
+// 单次 tick 最多接受多少步（tick 由 Kotlin 侧 20ms 一次驱动）
+static constexpr int kMaxStepsPerTick = 8;
 static bool activeLocked(int uid) {
     return installed.load() && enabled && nowNs() < deadlineNs && targets.count(uid);
 }
@@ -196,25 +207,80 @@ EXPORT jboolean Java_com_vincenthzr_locationspoofer_xposed_hooks_SystemStepNativ
     if (installed) return true;
     if (!hookStubs.empty()) return false;
     if (!handles || !types) return false;
-    if (shadowhook_init(SHADOWHOOK_MODE_SHARED, false) != 0) return false;
+    if (shadowhook_init(SHADOWHOOK_MODE_SHARED, false) != 0) {
+        LOGI("disabled: shadowhook_init failed");
+        return false;
+    }
     void* library = shadowhook_dlopen("libsensorservice.so");
     void* utils = shadowhook_dlopen("libutils.so");
+    // [PKR110 适配] 额外候选库：OPPO 把 SensorService 扩展拆到 libsensorserviceextimpl.so，
+    // 客户端 AIDL 在 libsensor.so。某些固件把内部类符号放在这些库里。
+    void* ext = shadowhook_dlopen("libsensorserviceextimpl.so");
+    void* sensor = shadowhook_dlopen("libsensor.so");
+    LOGI("libs: sensorservice=%p utils=%p extimpl=%p sensor=%p", library, utils, ext, sensor);
     if (!library || !utils) {
         if (library) shadowhook_dlclose(library);
         if (utils) shadowhook_dlclose(utils);
+        if (ext) shadowhook_dlclose(ext);
+        if (sensor) shadowhook_dlclose(sensor);
+        LOGI("disabled: required libraries unavailable");
         return false;
     }
-    void* send = shadowhook_dlsym(library, "_ZN7android13SensorService21SensorEventConnection10sendEventsEPK15sensors_event_tmPS2_PKNS_2wpIKS1_EE");
-    void* enable = shadowhook_dlsym(library, "_ZN7android13SensorService21SensorEventConnection13enableDisableEiblli");
-    void* ctor = shadowhook_dlsym(library, "_ZN7android13SensorService21SensorEventConnectionC1ERKNS_2spIS0_EEjNS_7String8EbRKNS_8String16ES9_");
-    void* dtor = shadowhook_dlsym(library, "_ZN7android13SensorService21SensorEventConnectionD2Ev");
-    createWeak = reinterpret_cast<decltype(createWeak)>(shadowhook_dlsym(utils, "_ZNK7android7RefBase10createWeakEPKv"));
-    decWeak = reinterpret_cast<decltype(decWeak)>(shadowhook_dlsym(utils, "_ZN7android7RefBase12weakref_type7decWeakEPKv"));
-    promote = reinterpret_cast<decltype(promote)>(shadowhook_dlsym(utils, "_ZN7android7RefBase12weakref_type16attemptIncStrongEPKv"));
-    decStrong = reinterpret_cast<decltype(decStrong)>(shadowhook_dlsym(utils, "_ZNK7android7RefBase9decStrongEPKv"));
+
+    // [PKR110 适配] 逐符号解析 + 多候选：固件间经常只差一个重载/一个限定名，
+    // 逐个尝试并在失败时打印角色名，便于直接定位缺失接口（ColorOS 16.1 上
+    // SensorEventConnection 的符号并不在动态符号表里，这里的结果就是判据）。
+    auto resolve = [](const char* role,
+                      std::initializer_list<std::pair<void*, const char*>> cands) -> void* {
+        int tried = 0;
+        for (const auto& c : cands) {
+            if (!c.first) continue;
+            ++tried;
+            void* p = shadowhook_dlsym(c.first, c.second);
+            if (!p) p = dlsym(RTLD_DEFAULT, c.second);
+            if (p) {
+                LOGI("symbol %s -> %p (via %s)", role, p, c.second);
+                return p;
+            }
+        }
+        LOGI("symbol %s MISSING (tried %d candidate(s))", role, tried);
+        return nullptr;
+    };
+
+    void* send = resolve("sendEvents", {
+        {library, "_ZN7android13SensorService21SensorEventConnection10sendEventsEPK15sensors_event_tmPS2_PKNS_2wpIKS1_EE"},
+        {library, "_ZN7android13SensorService21SensorEventConnection10sendEventsEPK15sensors_event_tmPS2_"},
+        {sensor,  "_ZN7android13SensorService21SensorEventConnection10sendEventsEPK15sensors_event_tmPS2_PKNS_2wpIKS1_EE"},
+    });
+    void* enable = resolve("enableDisable", {
+        {library, "_ZN7android13SensorService21SensorEventConnection13enableDisableEiblli"},
+        {library, "_ZN7android13SensorService21SensorEventConnection13enableDisableEibllib"},
+    });
+    void* ctor = resolve("ctor", {
+        {library, "_ZN7android13SensorService21SensorEventConnectionC1ERKNS_2spIS0_EEjNS_7String8EbRKNS_8String16ES9_"},
+        {library, "_ZN7android13SensorService21SensorEventConnectionC2ERKNS_2spIS0_EEjNS_7String8EbRKNS_8String16ES9_"},
+    });
+    void* dtor = resolve("dtor", {
+        {library, "_ZN7android13SensorService21SensorEventConnectionD2Ev"},
+        {library, "_ZN7android13SensorService21SensorEventConnectionD1Ev"},
+        {library, "_ZN7android13SensorService21SensorEventConnectionD0Ev"},
+    });
+    createWeak = reinterpret_cast<decltype(createWeak)>(resolve("RefBase::createWeak",
+        {{utils, "_ZNK7android7RefBase10createWeakEPKv"}, {library, "_ZNK7android7RefBase10createWeakEPKv"}}));
+    decWeak = reinterpret_cast<decltype(decWeak)>(resolve("RefBase::decWeak",
+        {{utils, "_ZN7android7RefBase12weakref_type7decWeakEPKv"}, {library, "_ZN7android7RefBase12weakref_type7decWeakEPKv"}}));
+    promote = reinterpret_cast<decltype(promote)>(resolve("RefBase::attemptIncStrong",
+        {{utils, "_ZN7android7RefBase12weakref_type16attemptIncStrongEPKv"}, {library, "_ZN7android7RefBase12weakref_type16attemptIncStrongEPKv"}}));
+    decStrong = reinterpret_cast<decltype(decStrong)>(resolve("RefBase::decStrong",
+        {{utils, "_ZNK7android7RefBase9decStrongEPKv"}, {library, "_ZNK7android7RefBase9decStrongEPKv"}}));
     shadowhook_dlclose(library); shadowhook_dlclose(utils);
+    if (ext) shadowhook_dlclose(ext);
+    if (sensor) shadowhook_dlclose(sensor);
     if (!send || !enable || !ctor || !dtor || !createWeak || !decWeak || !promote || !decStrong) {
-        LOGI("disabled: required SensorService/RefBase ABI symbols unavailable");
+        LOGI("disabled: required SensorService/RefBase ABI symbols unavailable "
+             "(send=%d enable=%d ctor=%d dtor=%d weak=%d decWeak=%d promote=%d decStrong=%d)",
+             send != nullptr, enable != nullptr, ctor != nullptr, dtor != nullptr,
+             createWeak != nullptr, decWeak != nullptr, promote != nullptr, decStrong != nullptr);
         return false;
     }
     auto n = env->GetArrayLength(handles);
@@ -266,7 +332,7 @@ static void dispatchTick(bool on, const std::vector<jint>& uids, jlong total, co
     std::lock_guard<std::mutex> tickLock(tickMutex);
     if (!installed.load()) return;
     const int64_t now = nowNs();
-    if (times.size() > 8 || total < 0) return;
+    if (static_cast<int>(times.size()) > kMaxStepsPerTick || total < 0) return;
     std::vector<std::shared_ptr<Connection>> snapshot;
     {
         std::lock_guard<std::mutex> lock(stateMutex);
@@ -289,6 +355,9 @@ static void dispatchTick(bool on, const std::vector<jint>& uids, jlong total, co
                 state->counter = std::max(state->counter, state->realCounter);
                 state->announceCounter = true;
                 state->registeredNs = now;
+                // 速率窗口按会话重置：新会话不该继承上一会话的配额
+                state->rateWindowNs = now;
+                state->stepsInWindow = 0;
             }
             state->wasActive = active;
             auto append = [&](int type, int64_t stamp) {
@@ -303,7 +372,21 @@ static void dispatchTick(bool on, const std::vector<jint>& uids, jlong total, co
             if (active) {
                 bool crossed = false;
                 // Count only emitted crossings, not elapsed paused time or a reset absolute phase.
-                for (auto time : times) if (time > state->registeredNs && time <= now && now-time <= 2000000000LL) {
+                for (auto time : times) {
+                    if (!(time > state->registeredNs && time <= now && now - time <= 2000000000LL)) continue;
+                    // [PKR110 适配] 生理速率闸：滑动 1 秒窗口内最多 kMaxStepsPerSecond 步。
+                    // 越界事件直接丢弃（并推进 registeredNs，避免被反复重试），
+                    // 这样即使相位发生跳变，宿主最多也只会看到 4 步/秒。
+                    if (now - state->rateWindowNs >= 1000000000LL) {
+                        state->rateWindowNs = now;
+                        state->stepsInWindow = 0;
+                    }
+                    if (state->stepsInWindow >= kMaxStepsPerSecond) {
+                        ++rateLimited;
+                        state->registeredNs = time;
+                        continue;
+                    }
+                    ++state->stepsInWindow;
                     crossed = true;
                     ++state->counter;
                     append(ASENSOR_TYPE_STEP_COUNTER, time);
@@ -338,8 +421,9 @@ EXPORT void Java_com_vincenthzr_locationspoofer_xposed_hooks_SystemStepNative_ti
 
 EXPORT jlongArray Java_com_vincenthzr_locationspoofer_xposed_hooks_SystemStepNative_stats(JNIEnv* env, jclass) {
     std::lock_guard<std::mutex> lock(stateMutex);
-    jlong values[] = {jlong(installed.load()),jlong(connections.size()),jlong(emitted),jlong(suppressed)};
-    auto result=env->NewLongArray(4); env->SetLongArrayRegion(result,0,4,values); return result;
+    // [0]=installed [1]=connections [2]=emitted [3]=suppressed [4]=rateLimited（被速率闸丢弃的越界事件）
+    jlong values[] = {jlong(installed.load()),jlong(connections.size()),jlong(emitted),jlong(suppressed),jlong(rateLimited)};
+    auto result=env->NewLongArray(5); env->SetLongArrayRegion(result,0,5,values); return result;
 }
 
 EXPORT jboolean Java_com_vincenthzr_locationspoofer_xposed_hooks_SystemStepNative_uninstall(JNIEnv*, jclass) {

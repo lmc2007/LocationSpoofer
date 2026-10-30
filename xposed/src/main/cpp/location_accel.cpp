@@ -3,6 +3,7 @@
 #include <android/log.h>
 #include <android/sensor.h>
 #include <shadowhook.h>
+#include <dlfcn.h>
 #include <unordered_map>
 #include <sys/types.h>
 #include <time.h>
@@ -25,8 +26,15 @@ constexpr const char* kSendEventsSymbol =
     "_ZN7android13SensorService21SensorEventConnection10sendEventsEPK15sensors_event_tmPS2_PKNS_2wpIKS1_EE";
 constexpr const char* kConstructorSymbol =
     "_ZN7android13SensorService21SensorEventConnectionC1ERKNS_2spIS0_EEjNS_7String8EbRKNS_8String16ES9_";
+constexpr const char* kConstructorAlternateSymbol =
+    "_ZN7android13SensorService21SensorEventConnectionC2ERKNS_2spIS0_EEjNS_7String8EbRKNS_8String16ES9_";
 constexpr const char* kDestructorSymbol =
     "_ZN7android13SensorService21SensorEventConnectionD2Ev";
+constexpr const char* kDestructorAlternateSymbol =
+    "_ZN7android13SensorService21SensorEventConnectionD1Ev";
+// 无第三个参数（不带 mapFlushEventsToConnections）的历史重载，某些固件只导出这个
+constexpr const char* kSendEventsShortSymbol =
+    "_ZN7android13SensorService21SensorEventConnection10sendEventsEPK15sensors_event_tmPS2_";
 // String8 is a non-trivial C++ value, passed indirectly under the arm64 C++ ABI.
 using ConstructorFn = void (*)(void*, const void*, uint32_t, void*, bool, const void*, const void*);
 using DestructorFn = void (*)(void*, const void*);
@@ -52,6 +60,24 @@ std::atomic<bool> installed{false};
 std::atomic<bool> enabled{false};
 std::atomic<double> speedMs{0.0};
 std::atomic<int64_t> simulatedSteps{2350};
+
+// [PKR110 适配] 可观测性：这条链路以前完全没有成功路径日志，导致"没效果"无法定位到
+// "没装上 / 目标 App 没订阅 / 订阅了但类型不是我们在改的" 中的哪一个环节。
+std::atomic<uint64_t> diagSeenAccel{0};
+std::atomic<uint64_t> diagSeenLinear{0};
+std::atomic<uint64_t> diagSeenGravity{0};
+std::atomic<uint64_t> diagSeenGyro{0};
+std::atomic<uint64_t> diagSeenHeading{0};
+std::atomic<uint64_t> diagRewroteHeading{0};
+std::atomic<uint64_t> diagRewroteAccel{0};
+std::atomic<uint64_t> diagRewroteLinear{0};
+std::atomic<uint64_t> diagRewroteGravity{0};
+std::atomic<uint64_t> diagRewroteGyro{0};
+// 陀螺仪没录过模板时会被原样放过，单独计数以便和 rewrote 区分开
+std::atomic<uint64_t> diagGyroSkipped{0};
+std::atomic<uint64_t> diagPassthroughUntargeted{0};
+std::atomic<int64_t> diagLastLogNs{0};
+constexpr int64_t kDiagIntervalNs = 10'000'000'000LL;
 
 std::mutex stateMutex;
 std::mutex lifecycleMutex;
@@ -109,6 +135,91 @@ void applyUpstreamVibration(ASensorEvent& event, const motion_gait::Parameters& 
     std::copy(values.begin(), values.end(), event.data);
 }
 
+/** 线性加速度（去重力）：与 [applyUpstreamVibration] 共用同一份波形，减去重力得到。 */
+void applyLinearVibration(ASensorEvent& event, const motion_gait::Parameters& params, int64_t now) {
+    const int64_t timestamp = event.timestamp > 0 ? event.timestamp : now;
+    const double steps = params.steps + double(timestamp - params.anchorNs) / 1e9 * params.cadence / 60.0;
+    thread_local std::mt19937_64 random(static_cast<uint64_t>(now));
+    thread_local std::normal_distribution<double> gaussian(0.0, 1.0);
+    const auto values =
+        motion_gait::sampleLinear(params, steps, gaussian(random), gaussian(random), gaussian(random));
+    std::copy(values.begin(), values.end(), event.data);
+}
+
+/**
+ * 重力传感器：慢变量，恒为 (0, 0, g) 叠加毫厘级噪声。
+ *
+ * 之所以也要改写：`accel = gravity + linear` 是系统层的恒等式，任何一处对不上都可能在
+ * 交叉校验里露馅。这里只给极小噪声，保持"稳定"这一物理特征。
+ */
+void applyGravity(ASensorEvent& event) {
+    thread_local std::mt19937_64 random(static_cast<uint64_t>(nowNs()));
+    thread_local std::normal_distribution<double> gaussian(0.0, 1.0);
+    event.data[0] = float(gaussian(random) * 0.02);
+    event.data[1] = float(gaussian(random) * 0.02);
+    event.data[2] = float(motion_gait::gravity + gaussian(random) * 0.02);
+}
+
+/**
+ * 陀螺仪回放：与加速度计共用同一份相位（含同一份随机偏移与旋转）。
+ * 用户没录到陀螺仪曲线时返回 false，调用方保持系统原值不动（不伪造总比伪造错的好）。
+ */
+bool applyGyro(ASensorEvent& event, const motion_gait::Parameters& params, int64_t now) {
+    const int64_t timestamp = event.timestamp > 0 ? event.timestamp : now;
+    const double steps = params.steps + double(timestamp - params.anchorNs) / 1e9 * params.cadence / 60.0;
+    thread_local std::mt19937_64 random(static_cast<uint64_t>(now));
+    thread_local std::normal_distribution<double> gaussian(0.0, 1.0);
+    std::array<float, 3> values{};
+    if (!motion_gait::sampleGyro(params, steps, values, gaussian(random), gaussian(random), gaussian(random))) {
+        return false;
+    }
+    std::copy(values.begin(), values.end(), event.data);
+    return true;
+}
+
+bool isRelevantMotionType(int32_t type) {
+    return type == ASENSOR_TYPE_ACCELEROMETER || type == ASENSOR_TYPE_LINEAR_ACCELERATION ||
+           type == ASENSOR_TYPE_GRAVITY || type == ASENSOR_TYPE_GYROSCOPE ||
+           motion_gait::isHeadingSensorType(type);
+}
+
+/** 10 秒一条的成功路径诊断：没有它就无法判断"没效果"断在哪个环节 */
+void maybeLogDiag() {
+    const int64_t now = nowNs();
+    const int64_t last = diagLastLogNs.load(std::memory_order_relaxed);
+    if (last != 0 && now - last < kDiagIntervalNs) return;
+    diagLastLogNs.store(now, std::memory_order_relaxed);
+    size_t targets = 0;
+    size_t observed = 0;
+    int hasTemplate = 0;
+    int hasGyroTemplate = 0;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        targets = targetUids.size();
+        observed = observedUids.size();
+        hasTemplate = gaitParameters.gait.size() == 192 ? 1 : 0;
+        hasGyroTemplate = gaitParameters.gyro.size() == 192 ? 1 : 0;
+    }
+    __android_log_print(ANDROID_LOG_INFO, kTag,
+        "diag enabled=%d speed=%.2f targets=%zu observed=%zu templates[accel=%d gyro=%d] "
+        "seen[accel=%llu linear=%llu gravity=%llu gyro=%llu heading=%llu] "
+        "rewrote[accel=%llu linear=%llu gravity=%llu gyro=%llu heading=%llu] gyroSkipped=%llu untargeted=%llu",
+        enabled.load(std::memory_order_relaxed) ? 1 : 0,
+        speedMs.load(std::memory_order_relaxed), targets, observed, hasTemplate, hasGyroTemplate,
+        static_cast<unsigned long long>(diagSeenAccel.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(diagSeenLinear.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(diagSeenGravity.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(diagSeenGyro.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(diagSeenHeading.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(diagRewroteAccel.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(diagRewroteLinear.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(diagRewroteGravity.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(diagRewroteGyro.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(diagRewroteHeading.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(diagGyroSkipped.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(diagPassthroughUntargeted.load(std::memory_order_relaxed)));
+}
+
 int32_t sendEventsHook(
         void* self,
         const ASensorEvent* events,
@@ -123,20 +234,34 @@ int32_t sendEventsHook(
 
     const int uid = connectionUid(self);
     observeUid(uid);
+    // 每个批次都过一遍诊断（只是为了周期打点，不做任何改写）
+    maybeLogDiag();
 
-    bool hasRelevantSensor = false;
+    bool seenAccel = false;
+    bool seenLinear = false;
+    bool seenGravity = false;
+    bool seenGyro = false;
+    bool seenHeading = false;
     for (size_t i = 0; i < count; ++i) {
-        const int type = events[i].type;
-        if (type == ASENSOR_TYPE_ACCELEROMETER) {
-            hasRelevantSensor = true;
-        }
+        const int32_t type = events[i].type;
+        if (type == ASENSOR_TYPE_ACCELEROMETER) seenAccel = true;
+        else if (type == ASENSOR_TYPE_LINEAR_ACCELERATION) seenLinear = true;
+        else if (type == ASENSOR_TYPE_GRAVITY) seenGravity = true;
+        else if (type == ASENSOR_TYPE_GYROSCOPE) seenGyro = true;
+        else if (motion_gait::isHeadingSensorType(type)) seenHeading = true;
     }
-    if (!hasRelevantSensor) {
+    if (seenAccel) diagSeenAccel.fetch_add(1, std::memory_order_relaxed);
+    if (seenLinear) diagSeenLinear.fetch_add(1, std::memory_order_relaxed);
+    if (seenGravity) diagSeenGravity.fetch_add(1, std::memory_order_relaxed);
+    if (seenGyro) diagSeenGyro.fetch_add(1, std::memory_order_relaxed);
+    if (seenHeading) diagSeenHeading.fetch_add(1, std::memory_order_relaxed);
+
+    if (!seenAccel && !seenLinear && !seenGravity && !seenGyro && !seenHeading) {
         return originalSendEvents(self, events, count, scratch, flushMap);
     }
 
-
     if (!enabled.load(std::memory_order_relaxed) || uid <= 1000 || !isTargetUid(uid)) {
+        diagPassthroughUntargeted.fetch_add(1, std::memory_order_relaxed);
         return originalSendEvents(self, events, count, scratch, flushMap);
     }
 
@@ -159,9 +284,54 @@ int32_t sendEventsHook(
     std::vector<ASensorEvent> copy(events, events + count);
     bool changed = false;
     for (ASensorEvent& event : copy) {
-        if (event.type == ASENSOR_TYPE_ACCELEROMETER) {
-            applyUpstreamVibration(event, gait, now);
-            changed = true;
+        if (!isRelevantMotionType(event.type)) continue;
+        switch (event.type) {
+            case ASENSOR_TYPE_ACCELEROMETER:
+                applyUpstreamVibration(event, gait, now);
+                diagRewroteAccel.fetch_add(1, std::memory_order_relaxed);
+                changed = true;
+                break;
+            case ASENSOR_TYPE_LINEAR_ACCELERATION:
+                applyLinearVibration(event, gait, now);
+                diagRewroteLinear.fetch_add(1, std::memory_order_relaxed);
+                changed = true;
+                break;
+            case ASENSOR_TYPE_GRAVITY:
+                applyGravity(event);
+                diagRewroteGravity.fetch_add(1, std::memory_order_relaxed);
+                changed = true;
+                break;
+            case ASENSOR_TYPE_GYROSCOPE:
+                // 没录到陀螺仪曲线时保持系统原值（不写回，也就不算 changed）
+                if (applyGyro(event, gait, now)) {
+                    diagRewroteGyro.fetch_add(1, std::memory_order_relaxed);
+                    changed = true;
+                } else {
+                    diagGyroSkipped.fetch_add(1, std::memory_order_relaxed);
+                }
+                break;
+            default:
+                // 朝向类传感器（旋转矢量/方向）：把设备水平朝向改写成模拟航向。
+                // 运动世界这类 App 的方向箭头读姿态不读 GPS bearing。
+                if (motion_gait::isHeadingSensorType(event.type)) {
+                    const double heading = motion_gait::interpolatedHeading(gait, now);
+                    bool rewrote = false;
+                    if (heading >= 0.0) {
+                        if (event.type == 3 /* TYPE_ORIENTATION（已废弃，NDK 无常量） */) {
+                            if (std::isfinite(event.data[0])) {
+                                event.data[0] = static_cast<float>(std::fmod(heading, 360.0));
+                                rewrote = true;
+                            }
+                        } else if (motion_gait::rotateQuaternionToHeading(event.data, heading)) {
+                            rewrote = true;
+                        }
+                    }
+                    if (rewrote) {
+                        diagRewroteHeading.fetch_add(1, std::memory_order_relaxed);
+                        changed = true;
+                    }
+                }
+                break;
         }
     }
     if (changed) {
@@ -208,13 +378,55 @@ bool installHooks() {
 
     void* library = shadowhook_dlopen("libsensorservice.so");
     if (library == nullptr) return false;
-    hookedSendEvents = shadowhook_dlsym(library, kSendEventsSymbol);
-    void* constructor = shadowhook_dlsym(library, kConstructorSymbol);
-    void* destructor = shadowhook_dlsym(library, kDestructorSymbol);
+    // [PKR110 适配] 与 system_steps.cpp 对齐：某些固件（实测 ColorOS 16.1 / PKR110）不在
+    // libsensorservice.so 的动态符号表里导出 SensorEventConnection 的方法，而是拆到
+    // libsensorserviceextimpl.so，或只留在 libsensor.so / RTLD_DEFAULT 的全局符号里。
+    // 原来的单候选写法会让"步频能装、加速度装不上"这种不对称无声发生。
+    void* extLibrary = shadowhook_dlopen("libsensorserviceextimpl.so");
+    void* sensorLibrary = shadowhook_dlopen("libsensor.so");
+
+    auto resolve = [](const char* role,
+                      std::initializer_list<std::pair<void*, const char*>> candidates) -> void* {
+        int tried = 0;
+        for (const auto& candidate : candidates) {
+            if (candidate.first == nullptr) continue;
+            ++tried;
+            void* address = shadowhook_dlsym(candidate.first, candidate.second);
+            if (address == nullptr) address = dlsym(RTLD_DEFAULT, candidate.second);
+            if (address != nullptr) {
+                __android_log_print(ANDROID_LOG_INFO, kTag, "symbol %s -> %p (via %s)", role, address,
+                                    candidate.second);
+                return address;
+            }
+        }
+        __android_log_print(ANDROID_LOG_WARN, kTag, "symbol %s MISSING (tried %d candidate(s))", role, tried);
+        return nullptr;
+    };
+
+    hookedSendEvents = resolve("sendEvents", {
+        {library, kSendEventsSymbol},
+        {library, kSendEventsShortSymbol},
+        {sensorLibrary, kSendEventsSymbol},
+        {extLibrary, kSendEventsSymbol},
+    });
+    void* constructor = resolve("ctor", {
+        {library, kConstructorSymbol},
+        {library, kConstructorAlternateSymbol},
+        {extLibrary, kConstructorSymbol},
+    });
+    void* destructor = resolve("dtor", {
+        {library, kDestructorSymbol},
+        {library, kDestructorAlternateSymbol},
+        {extLibrary, kDestructorSymbol},
+    });
     shadowhook_dlclose(library);
+    if (extLibrary != nullptr) shadowhook_dlclose(extLibrary);
+    if (sensorLibrary != nullptr) shadowhook_dlclose(sensorLibrary);
     if (hookedSendEvents == nullptr || constructor == nullptr || destructor == nullptr) {
         __android_log_print(ANDROID_LOG_WARN, kTag,
-            "Native sensors disabled: required SensorEventConnection ABI symbols unavailable");
+            "Native sensors disabled: required SensorEventConnection ABI symbols unavailable "
+            "(sendEvents=%d ctor=%d dtor=%d)", hookedSendEvents != nullptr, constructor != nullptr,
+            destructor != nullptr);
         return false;
     }
     // Existing connections without a captured UID pass through. New connections are tracked
@@ -242,6 +454,8 @@ void resetState() {
     targetUids.clear();
     observedUids.clear();
     connectionUids.clear();
+    // 卸载后不允许残留旧模板/旧相位偏移
+    gaitParameters = motion_gait::Parameters{};
 }
 
 }  // namespace
@@ -261,7 +475,9 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_vincenthzr_locationspoofer_xposed_hooks_SystemAccelNative_configure(
         JNIEnv* env, jclass, jboolean active, jintArray uids, jdouble speed, jint cadence,
         jlong totalSteps, jdouble phaseSteps, jdouble phaseCadence,
-        jlong anchorNs, jlong session, jint level, jfloatArray templateValues) {
+        jlong anchorNs, jlong session, jint level, jfloatArray templateValues,
+        jdouble phaseOffset, jdouble yawRad, jfloatArray gyroValues,
+        jdouble headingFromDeg, jdouble headingToDeg, jlong headingFromNs, jlong headingToNs) {
     std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex);
     if (!installed.load()) return;
     std::unordered_set<int> next;
@@ -282,11 +498,26 @@ Java_com_vincenthzr_locationspoofer_xposed_hooks_SystemAccelNative_configure(
     gait.anchorNs = anchorNs;
     gait.session = session;
     gait.level = level;
+    gait.phaseOffset = std::isfinite(phaseOffset) ? phaseOffset : 0.0;
+    gait.yawRad = std::isfinite(yawRad) ? yawRad : 0.0;
     if (templateValues != nullptr && env->GetArrayLength(templateValues) == 192) {
         gait.gait.resize(192);
         env->GetFloatArrayRegion(templateValues, 0, 192, gait.gait.data());
         if (!std::all_of(gait.gait.begin(), gait.gait.end(), [](float v) { return std::isfinite(v); })) gait.gait.clear();
     }
+    if (gyroValues != nullptr && env->GetArrayLength(gyroValues) == 192) {
+        gait.gyro.resize(192);
+        env->GetFloatArrayRegion(gyroValues, 0, 192, gait.gyro.data());
+        if (!std::all_of(gait.gyro.begin(), gait.gyro.end(), [](float v) { return std::isfinite(v); })) gait.gyro.clear();
+    }
+    // 航向快照：Java 每 50ms 推一拍（上一拍 → 当前拍），原生在两拍间沿短弧插值。
+    // 任一端非法（未启用 / 首拍）都置无效 ⇒ 旋转矢量原样放过，不猜航向。
+    gait.headingFromDeg = std::isfinite(headingFromDeg) ? static_cast<float>(headingFromDeg) : 0.f;
+    gait.headingToDeg = std::isfinite(headingToDeg) ? static_cast<float>(headingToDeg) : 0.f;
+    gait.headingFromNs = headingFromNs;
+    gait.headingToNs = headingToNs;
+    gait.headingValid = active == JNI_TRUE && headingFromNs > 0 && headingToNs > headingFromNs &&
+        std::isfinite(headingFromDeg) && std::isfinite(headingToDeg);
     {
         std::lock_guard<std::mutex> lock(stateMutex);
         targetUids.swap(next);

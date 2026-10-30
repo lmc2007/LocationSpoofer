@@ -27,6 +27,16 @@ object RouteEngine {
      */
     private const val JOYSTICK_MAX_EXTRAPOLATION_MS = 3000L
 
+    /**
+     * 航向的取样窗口（毫秒）：真实 GPS 的 course over ground 是"前后几个定位点连线的方向"，
+     * 不是路径切线。取过去 3.5 秒的位移方向作为航向 ⇒ 拐角处航向在窗口时长内**平滑转过去**，
+     * 而不是瞬间跳到新线段的方向（跳变是导航轨迹一眼假的典型特征）。
+     */
+    private const val COURSE_WINDOW_MS = 3_500L
+
+    /** 窗口内位移小于这个值（米）时位移方向不可信（速度太低 / 刚起步），退回路径切线 */
+    private const val MIN_COURSE_BASELINE_M = 0.3
+
     // 配置 JSON 只在文件变化时才重新解析，同一个 JSONArray 实例对应同一条路线，按实例缓存即可
     @Volatile private var cachedRouteArray: JSONArray? = null
     @Volatile private var cachedPath: RoutePath? = null
@@ -50,9 +60,13 @@ object RouteEngine {
         val startTime = config.optLong("start_timestamp", 0L)
         if (speed <= 0.0 || startTime <= 0L) return SpoofedMotion(base.lat, base.lng, bearing, 0f)
 
-        val elapsedSec = (now - startTime).coerceIn(0L, JOYSTICK_MAX_EXTRAPOLATION_MS) / 1000.0
+        val elapsedMs = (now - startTime).coerceAtLeast(0L)
+        val elapsedSec = elapsedMs.coerceAtMost(JOYSTICK_MAX_EXTRAPOLATION_MS) / 1000.0
         val pos = GeoMath.destination(base, bearing.toDouble(), speed * elapsedSec)
-        return SpoofedMotion(pos.lat, pos.lng, bearing, speed.toFloat())
+        // 摇杆方向是用户拧出来的直线，真实 GPS 的航向不会锁得这么死 —— 叠加同一份确定性抖动
+        val wobble = realismSession(config, startTime).bearingWobbleDeg(elapsedMs / 1000.0)
+        val wobbling = ((bearing + wobble) % 360.0 + 360.0) % 360.0
+        return SpoofedMotion(pos.lat, pos.lng, wobbling.toFloat(), speed.toFloat())
     }
 
     fun calculateCurrentPosition(config: JSONObject, now: Long = System.currentTimeMillis()): SpoofedMotion {
@@ -81,7 +95,21 @@ object RouteEngine {
 
         val pos = path.positionAt(traveled, config.optBoolean("stop_at_destination", false))
         val currentSpeed = if (pos.arrived) 0f else realism.speed(speed, elapsedSec).toFloat()
-        return SpoofedMotion(pos.lat, pos.lng, pos.bearing, currentSpeed)
+
+        // 航向 = 过去 COURSE_WINDOW_MS 的平均位移方向（真实 GPS 的 course 就是这么算出来的），
+        // 拐角在窗口时长内平滑转过去；再叠加确定性的航向抖动。窗口两端的距离都走同一套
+        // realism.distance ⇒ 各进程对同一时刻算出同一航向，与位置一样跨进程一致。
+        val stopAtDestination = config.optBoolean("stop_at_destination", false)
+        val pastElapsedSec = (elapsedSec - COURSE_WINDOW_MS / 1000.0).coerceAtLeast(0.0)
+        val pastPos = path.positionAt(offset + realism.distance(speed, pastElapsedSec), stopAtDestination)
+        val movedM = GeoMath.distance(LatLng(pastPos.lat, pastPos.lng), LatLng(pos.lat, pos.lng))
+        val courseBearing = if (movedM >= MIN_COURSE_BASELINE_M) {
+            GeoMath.bearing(LatLng(pastPos.lat, pastPos.lng), LatLng(pos.lat, pos.lng))
+        } else {
+            pos.bearing
+        }
+        val bearing = ((courseBearing + realism.bearingWobbleDeg(elapsedSec)) % 360.0 + 360.0) % 360.0
+        return SpoofedMotion(pos.lat, pos.lng, bearing.toFloat(), currentSpeed)
     }
 
     /**

@@ -312,6 +312,28 @@ private fun GaitCard(viewModel: MainViewModel, uiState: AppState, isDark: Boolea
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
                 )
                 if (cadence != null) {
+                    // 录到的通道与质量：陀螺仪是可选通道（没有它时回放保持系统原值）
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = stringResource(
+                            if (uiState.gaitTemplateHasGyro) R.string.gait_channel_accel_gyro
+                            else R.string.gait_channel_accel
+                        ),
+                        fontSize = 12.5.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                    )
+                    if (uiState.gaitTemplateSampleHz > 0.0) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = stringResource(
+                                R.string.gait_quality_format,
+                                uiState.gaitTemplateSampleHz,
+                                uiState.gaitTemplateDurationSec
+                            ),
+                            fontSize = 12.5.sp,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                        )
+                    }
                     Spacer(Modifier.height(6.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
