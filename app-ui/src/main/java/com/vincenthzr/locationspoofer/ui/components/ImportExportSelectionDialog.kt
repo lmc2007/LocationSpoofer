@@ -35,10 +35,12 @@ import com.vincenthzr.locationspoofer.ui.theme.noRippleClickable
 fun ImportExportSelectionDialog(
     isExport: Boolean,
     counts: ImportExportCounts,
+    /** 初始勾选；无 root 工作台的导出默认勾"采集数据+路线" */
+    initialSelection: ImportExportSelection = ImportExportSelection(),
     onConfirm: (ImportExportSelection) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var selection by remember { mutableStateOf(ImportExportSelection()) }
+    var selection by remember { mutableStateOf(initialSelection) }
 
     Dialog(onDismissRequest = onDismiss) {
         Card(

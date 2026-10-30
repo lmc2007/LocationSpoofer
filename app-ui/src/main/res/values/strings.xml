@@ -83,10 +83,13 @@
     <string name="speed_fluctuation_desc">During route simulation the speed slowly drifts within this range, so every kilometer has a slightly different pace</string>
     <string name="realism_next_session_hint">Changes take effect the next time you start spoofing</string>
     <string name="gait_title">Personal Gait</string>
-    <string name="gait_desc">Put the phone where you usually carry it (e.g. a pocket) and walk normally for 20 seconds. Your gait is replayed at the simulated cadence with natural step-to-step variation.</string>
+    <string name="gait_desc">Put the phone where you usually carry it (e.g. a pocket) and walk normally for 20 seconds. The recording captures three-axis accelerometer, three-axis gyroscope and the system step counter. Your gait is looped at the simulated cadence with natural step-to-step variation, a random per-session start phase and slow phase drift.</string>
     <string name="gait_scope_hint">Step and accelerometer simulation only applies to apps checked in the LSPosed scope</string>
     <string name="gait_not_recorded">Not recorded yet, using the built-in gait waveform</string>
     <string name="gait_recorded_format">Recorded: %1$d steps/min, %2$d strides</string>
+    <string name="gait_channel_accel">Channels: accelerometer</string>
+    <string name="gait_channel_accel_gyro">Channels: accelerometer + gyroscope</string>
+    <string name="gait_quality_format">Sampled at %1$.0f Hz over %2$.0f s</string>
     <string name="gait_use_template">Use recorded gait</string>
     <string name="gait_record">Record</string>
     <string name="gait_rerecord">Re-record</string>
@@ -258,6 +261,7 @@
     <string name="env_map_scan">Collect Local Data</string>
     <string name="scanning_reference_points">Scanning... %1$d reference points collected</string>
     <string name="view_heatmap_start_scan">Scan and collect nearby cell tower &amp; Wi-Fi signals in real time</string>
+    <string name="env_map_scan_hint">To get a route and its environment in a single walk, use the record button on the Route tab. Route collection here is for pre-drawn corridors.</string>
     <string name="env_data_sharing">Import &amp; Export Data</string>
     <string name="env_data_sharing_desc">Backup or merge local environmental data in JSON format</string>
     <string name="import_data">Import</string>
@@ -637,4 +641,53 @@ Error details: %s</string>
     <string name="collection_route_delete_title">Delete collected route</string>
     <string name="collection_route_delete_message">Delete “%1$s” and all its collected samples?</string>
     <string name="local_collection_records_count">%1$d points · %2$d routes</string>
+
+    <!-- Real track recording -->
+    <string name="route_record_start">Record route</string>
+    <string name="route_record_stop">Finish</string>
+    <string name="route_record_title">Recording route</string>
+    <string name="route_record_stats">%1$d points · %2$s · %3$s</string>
+    <string name="route_record_hint">Walk the real route with the phone; surroundings (Wi-Fi / cell / Bluetooth) are captured along the way, then save it to your routes</string>
+    <string name="route_record_env_stats">%1$d environment samples</string>
+    <string name="route_record_env_truncated">Environment sample limit reached; only the first part was kept</string>
+    <string name="route_record_env_will_save">Will also save %1$d environment samples</string>
+    <string name="route_record_save_title">Save recorded route</string>
+    <string name="route_record_default_name">Recorded route %1$s</string>
+    <string name="route_record_saved">Saved to routes</string>
+    <string name="route_record_saved_with_env">Saved to routes with %1$d environment samples</string>
+    <string name="route_record_edit_points">Edit points</string>
+    <string name="route_point_edit_title">Edit route points</string>
+    <string name="route_point_edit_count">%1$d points</string>
+    <string name="route_point_edit_hint">Tap a numbered marker to delete that point; the line reconnects automatically</string>
+    <string name="route_point_edit_min_hint">At least 2 points are required</string>
+    <string name="route_point_edit_done">Done</string>
+    <string name="route_point_edit_insert_label">Insert at</string>
+    <string name="route_point_edit_insert_end">End</string>
+    <string name="route_point_edit_insert_at">Position %1$d</string>
+    <string name="route_point_edit_add">Add point</string>
+    <string name="route_point_edit_need_center">Center the map on where to add the point first</string>
+    <string name="route_record_discard">Discard</string>
+    <string name="route_record_too_short">Too few points, no route was created</string>
+    <string name="route_record_stop_spoofing_first">Stop spoofing before recording a real track</string>
+    <string name="route_record_need_permission">Location permission is required to record a route</string>
+    <string name="route_record_location_disabled">Location services are off; unable to record</string>
+    <string name="route_record_failed">Recording failed, please try again</string>
+
+    <!-- 无 root 工作台：跑步录制 + 分享/导入 -->
+    <string name="assist_record_title">Route recording</string>
+    <string name="assist_record_desc">Record your run (1 Hz GPS) and capture Wi-Fi/cell/Bluetooth fingerprints along the way. Save it here, then export &amp; share the data package to the spoofing device.</string>
+    <string name="assist_background_location_title">Background location not granted</string>
+    <string name="assist_background_location_desc">Recording runs with the screen off. Without background location the foreground service cannot receive fixes and the track will be empty.</string>
+    <string name="assist_background_location_button">Allow all-the-time location</string>
+    <string name="assist_battery_title">Battery optimization</string>
+    <string name="assist_battery_desc">Long recordings can be killed by the system battery saver. Exempt this app to keep recording for the whole run.</string>
+    <string name="assist_battery_button">Disable optimization</string>
+    <string name="assist_share_data">Share data package</string>
+    <string name="assist_share_chooser_title">Share locationspoofer data package</string>
+    <string name="assist_share_failed">Share failed, please send the exported file manually</string>
+    <string name="import_suffix"> (import)</string>
+    <string name="import_summary">Import done: %1$s</string>
+    <string name="import_summary_locations">%1$d collected entries (skipped %2$d)</string>
+    <string name="import_summary_routes">%1$d routes (skipped %2$d)</string>
+    <string name="import_summary_saved_locations">%1$d saved locations</string>
 </resources>

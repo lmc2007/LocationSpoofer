@@ -597,10 +597,34 @@ internal fun MainViewModel.applyImportPackage(
 ) {
     viewModelScope.launch(Dispatchers.IO) {
         try {
+            val importSuffix = context.getString(com.vincenthzr.locationspoofer.ui.R.string.import_suffix)
+            // 幂等统计：同名同几何跳过、同名不同几何改后缀，重复导入同一个包不会翻倍
+            var locationsInserted = 0
+            var collectionRoutesInserted = 0
+            var collectionRoutesSkipped = 0
+            var routesInserted = 0
+            var routesSkipped = 0
+            var savedLocationsInserted = 0
+
             // 安全导入环境定位点 (通过 copy(id = 0) 消除主键冲突，并正确绑定关联设备外键)
             if (selection.locations) {
                 pkg.locations.forEach { environmentDao.insertCompleteLocationData(it) }
-                pkg.collectionRoutes.forEach { environmentDao.insertCompleteCollectionRoute(it) }
+                locationsInserted = pkg.locations.size
+                if (pkg.collectionRoutes.isNotEmpty()) {
+                    val existingRoutes = environmentDao.getCollectionRoutes().map { it.route }
+                    val incomingRoutes = pkg.collectionRoutes.map { it.route }
+                    val plan = com.vincenthzr.locationspoofer.data.db.ImportMerge
+                        .planCollectionRouteImport(existingRoutes, incomingRoutes, importSuffix)
+                    plan.toInsert.forEach { (originalIndex, route) ->
+                        val newId = environmentDao.insertCollectionRoute(route)
+                        // 样本按原始下标回挂：跳过的路线（幂等命中）其样本也一并不再重写
+                        pkg.collectionRoutes.getOrNull(originalIndex)?.samples?.forEach {
+                            environmentDao.insertCompleteLocationData(it, newId)
+                        }
+                        collectionRoutesInserted++
+                    }
+                    collectionRoutesSkipped = plan.skipped
+                }
             }
 
             // 合并收藏点位 (避免重复点位)
@@ -609,16 +633,20 @@ internal fun MainViewModel.applyImportPackage(
                 pkg.savedLocations.forEach { loc ->
                     if (currentSaved.none { it.name == loc.name && it.lat == loc.lat && it.lng == loc.lng }) {
                         currentSaved.add(loc)
+                        savedLocationsInserted++
                     }
                 }
                 settingsRepository.setSavedLocations(currentSaved)
             }
 
-            // 合并保存的路线
+            // 合并保存的路线（同名同几何跳过；同名不同几何加导入后缀，见 [ImportMerge]）
             if (selection.savedRoutes && pkg.savedRoutes.isNotEmpty()) {
-                pkg.savedRoutes.forEach { route ->
-                    locationRepository.insertSavedRouteEntity(route.copy(id = 0))
-                }
+                val existingRoutes = locationRepository.getAllSavedRoutesList()
+                val plan = com.vincenthzr.locationspoofer.data.db.ImportMerge
+                    .planSavedRouteImport(existingRoutes, pkg.savedRoutes, importSuffix)
+                plan.toInsert.forEach { (_, route) -> locationRepository.insertSavedRouteEntity(route) }
+                routesInserted = plan.toInsert.size
+                routesSkipped = plan.skipped
             }
 
             // 合并应用坐标系配置
@@ -685,6 +713,42 @@ internal fun MainViewModel.applyImportPackage(
             }
 
             launch(Dispatchers.Main) {
+                // 导入结果报告：静默 onComplete 让用户不知道写进了什么，重复导入时尤其困惑
+                val summary = buildList {
+                    if (selection.locations) {
+                        add(
+                            context.getString(
+                                com.vincenthzr.locationspoofer.ui.R.string.import_summary_locations,
+                                locationsInserted + collectionRoutesInserted,
+                                collectionRoutesSkipped
+                            )
+                        )
+                    }
+                    if (selection.savedRoutes && pkg.savedRoutes.isNotEmpty()) {
+                        add(
+                            context.getString(
+                                com.vincenthzr.locationspoofer.ui.R.string.import_summary_routes,
+                                routesInserted,
+                                routesSkipped
+                            )
+                        )
+                    }
+                    if (selection.savedLocations && pkg.savedLocations.isNotEmpty()) {
+                        add(
+                            context.getString(
+                                com.vincenthzr.locationspoofer.ui.R.string.import_summary_saved_locations,
+                                savedLocationsInserted
+                            )
+                        )
+                    }
+                }.joinToString("；")
+                if (summary.isNotEmpty()) {
+                    android.widget.Toast.makeText(
+                        context,
+                        context.getString(com.vincenthzr.locationspoofer.ui.R.string.import_summary, summary),
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
                 onComplete()
             }
         } catch (e: Exception) {

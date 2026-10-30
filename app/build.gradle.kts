@@ -96,6 +96,10 @@ android {
             // 没配置发布密钥时回退到 debug 签名，保证新克隆仓库的人也能直接编译调试
             signingConfig = signingConfigs.getByName(if (hasReleaseKeystore) "release" else "debug")
             buildConfigField("String", "GOOGLE_MAPS_API_KEY", "\"$googleMapsApiKey\"")
+            // [本地调试改动，不进上游] 让自编包与官方发布版共存：
+            // 两者签名不同，共用 applicationId 会 INSTALL_FAILED_UPDATE_INCOMPATIBLE，
+            // 加后缀后可并行安装，便于与官方版做 A/B 对照而不丢 App 数据。
+            applicationIdSuffix = ".dev"
         }
         release {
             isMinifyEnabled = true
@@ -106,6 +110,9 @@ android {
             )
             signingConfig = signingConfigs.getByName("release")
             buildConfigField("String", "GOOGLE_MAPS_API_KEY", "\"$googleMapsApiKey\"")
+            // [本地调试改动，不进上游] 同 debug：与官方发布版共存。
+            // debug 包 68MB（未混淆 + 高德/百度 SDK）在设备上 dexopt 太慢，日常调试走 release 打包。
+            applicationIdSuffix = ".dev"
         }
     }
     compileOptions {

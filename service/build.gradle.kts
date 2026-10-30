@@ -34,6 +34,9 @@ kotlin {
 
 dependencies {
     implementation(project(":core-data"))
+    // 前台服务要用的 FrameworkConfigChannel.HEARTBEAT_PERIOD_MS 在 core-geo；
+    // core-data 是 implementation 依赖 core-geo，不会传递过来，这里必须显式声明
+    implementation(project(":core-geo"))
 
     implementation(libs.koin.android)
 

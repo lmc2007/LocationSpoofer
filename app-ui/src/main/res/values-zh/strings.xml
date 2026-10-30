@@ -88,10 +88,13 @@
     <string name="speed_fluctuation_desc">路线模拟时速度在该范围内缓慢起伏，每公里的配速不再完全相同</string>
     <string name="realism_next_session_hint">修改将在下次开始模拟时生效</string>
     <string name="gait_title">个人步态曲线</string>
-    <string name="gait_desc">把手机放在平时携带的位置（如裤兜），正常走路 20 秒完成录制。模拟时会按当前步频回放你的步态，并加入每一步的自然差异。</string>
+    <string name="gait_desc">把手机放在平时携带的位置（如裤兜），正常走路 20 秒完成录制。录制会同时采集三轴加速度计、三轴陀螺仪与系统计步器数据；模拟时按当前步频循环回放你的步态曲线，并叠加每一步的自然差异、随机会话起始相位与相位漂移。</string>
     <string name="gait_scope_hint">步数与加速度模拟只对 LSPosed 作用域中勾选的应用生效</string>
     <string name="gait_not_recorded">尚未录制，当前使用内置步态波形</string>
     <string name="gait_recorded_format">已录制：步频 %1$d 步/分钟，%2$d 个跨步</string>
+    <string name="gait_channel_accel">通道：加速度计</string>
+    <string name="gait_channel_accel_gyro">通道：加速度计 + 陀螺仪</string>
+    <string name="gait_quality_format">采样 %1$.0f Hz · 录制 %2$.0f 秒</string>
     <string name="gait_use_template">使用录制的步态</string>
     <string name="gait_record">开始录制</string>
     <string name="gait_rerecord">重新录制</string>
@@ -263,6 +266,7 @@
     <string name="env_map_scan">采集本地数据</string>
     <string name="scanning_reference_points">采集中... 已有 %1$d 个参考点</string>
     <string name="view_heatmap_start_scan">进入地图实时扫描与采集基站 Wi-Fi 特征</string>
+    <string name="env_map_scan_hint">想走一遍就同时得到路线与环境数据，请用「路线」页的录制按钮；本页的「路线采集」适合先在地图上画好折线再沿它采集。</string>
     <string name="env_data_sharing">导入与导出数据</string>
     <string name="env_data_sharing_desc">以标准 JSON 格式备份或合并本地数据</string>
     <string name="import_data">导入</string>
@@ -637,4 +641,53 @@
     <string name="collection_route_delete_title">删除采集路线</string>
     <string name="collection_route_delete_message">删除“%1$s”及其全部采样数据？</string>
     <string name="local_collection_records_count">%1$d 个点位 · %2$d 条路线</string>
+
+    <!-- 真实轨迹录制 -->
+    <string name="route_record_start">录制路线</string>
+    <string name="route_record_stop">结束录制</string>
+    <string name="route_record_title">正在录制路线</string>
+    <string name="route_record_stats">%1$d 个点 · %2$s · %3$s</string>
+    <string name="route_record_hint">请携带手机按真实路线行走，录制会同时采集沿途环境数据（Wi-Fi / 基站 / 蓝牙），结束后可保存到收藏路线</string>
+    <string name="route_record_env_stats">已采 %1$d 处环境</string>
+    <string name="route_record_env_truncated">环境数据已达上限，只记录了前一段</string>
+    <string name="route_record_env_will_save">将同时保存 %1$d 处沿途环境数据</string>
+    <string name="route_record_save_title">保存录制路线</string>
+    <string name="route_record_default_name">录制路线 %1$s</string>
+    <string name="route_record_saved">已保存到收藏路线</string>
+    <string name="route_record_saved_with_env">已保存到收藏路线，含 %1$d 处环境数据</string>
+    <string name="route_record_edit_points">编辑点位</string>
+    <string name="route_point_edit_title">编辑路线点位</string>
+    <string name="route_point_edit_count">共 %1$d 个点</string>
+    <string name="route_point_edit_hint">点击地图上的编号标记即可删除该点，折线会自动重新连接</string>
+    <string name="route_point_edit_min_hint">至少保留 2 个点，不能再删了</string>
+    <string name="route_point_edit_done">完成</string>
+    <string name="route_point_edit_insert_label">插入位置</string>
+    <string name="route_point_edit_insert_end">末尾</string>
+    <string name="route_point_edit_insert_at">第 %1$d 位</string>
+    <string name="route_point_edit_add">添加点位</string>
+    <string name="route_point_edit_need_center">请先把地图中心对准要添加的位置</string>
+    <string name="route_record_discard">放弃</string>
+    <string name="route_record_too_short">轨迹点太少，这次没有生成路线</string>
+    <string name="route_record_stop_spoofing_first">请先停止模拟定位，再录制真实轨迹</string>
+    <string name="route_record_need_permission">录制路线需要定位权限</string>
+    <string name="route_record_location_disabled">定位服务已关闭，无法录制路线</string>
+    <string name="route_record_failed">录制路线失败，请稍后再试</string>
+
+    <!-- 无 root 工作台：跑步录制 + 分享/导入 -->
+    <string name="assist_record_title">跑步录制</string>
+    <string name="assist_record_desc">边走边录跑步路线（1Hz GPS），并自动采集沿途 Wi-Fi/基站/蓝牙 环境指纹；保存后随数据包导出分享给模拟机。</string>
+    <string name="assist_background_location_title">未授予后台定位</string>
+    <string name="assist_background_location_desc">录制时手机通常息屏。没有"始终允许"定位权限，前台服务拿不到定位点，录出的轨迹会是空的。</string>
+    <string name="assist_background_location_button">允许始终定位</string>
+    <string name="assist_battery_title">电池优化</string>
+    <string name="assist_battery_desc">长时间录制可能被系统省电策略杀掉。将本应用加入白名单，保证全程不断录。</string>
+    <string name="assist_battery_button">关闭电池优化</string>
+    <string name="assist_share_data">分享数据包</string>
+    <string name="assist_share_chooser_title">分享 LocationSpoofer 数据包</string>
+    <string name="assist_share_failed">分享失败，请手动发送导出的文件</string>
+    <string name="import_suffix">（导入）</string>
+    <string name="import_summary">导入完成：%1$s</string>
+    <string name="import_summary_locations">采集数据 %1$d 条（跳过 %2$d）</string>
+    <string name="import_summary_routes">路线 %1$d 条（跳过 %2$d）</string>
+    <string name="import_summary_saved_locations">收藏点 %1$d 个</string>
 </resources>
