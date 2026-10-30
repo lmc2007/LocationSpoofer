@@ -53,9 +53,20 @@ import com.vincenthzr.locationspoofer.ui.screen.performPoiSearch
 import com.vincenthzr.locationspoofer.ui.screen.tabs.route.*
 import com.vincenthzr.locationspoofer.ui.theme.AccentBlue
 import com.vincenthzr.locationspoofer.ui.theme.AccentOrange
+import com.vincenthzr.locationspoofer.ui.theme.ErrorRed
 import com.vincenthzr.locationspoofer.ui.theme.noRippleClickable
 import com.vincenthzr.locationspoofer.ui.components.MapCoverageHelper
 import com.vincenthzr.locationspoofer.viewmodel.prepareRouteSimulationOptions
+import com.vincenthzr.locationspoofer.viewmodel.canRemoveRoutePoint
+import com.vincenthzr.locationspoofer.viewmodel.editRecordedRoute
+import com.vincenthzr.locationspoofer.viewmodel.enterRoutePointEditing
+import com.vincenthzr.locationspoofer.viewmodel.exitRoutePointEditing
+import com.vincenthzr.locationspoofer.viewmodel.insertRoutePoint
+import com.vincenthzr.locationspoofer.viewmodel.removeRoutePoint
+import com.vincenthzr.locationspoofer.viewmodel.routePointIndexFromTitle
+import com.vincenthzr.locationspoofer.viewmodel.routePointMarkerTitle
+import com.vincenthzr.locationspoofer.viewmodel.startRouteRecording
+import com.vincenthzr.locationspoofer.viewmodel.stopRouteRecording
 import com.vincenthzr.locationspoofer.viewmodel.MainViewModel
 import com.vincenthzr.locationspoofer.viewmodel.setAltitude
 import com.vincenthzr.locationspoofer.viewmodel.setAltitudeVariation
@@ -165,6 +176,11 @@ fun RouteTab(
         keyboardController?.hide()
     }
 
+    // 编辑点位时返回键先退出编辑（否则用户按返回会以为 App 卡住了）
+    BackHandler(enabled = uiState.isEditingRoutePoints) {
+        viewModel.exitRoutePointEditing()
+    }
+
     val density = LocalDensity.current
     val bottomActionHeightDp = with(density) { bottomActionHeightPx.toDp() }
 
@@ -175,7 +191,24 @@ fun RouteTab(
 
     val manageDataList = manageDataViewModel.uiState.collectAsState().value.dataList
     var liveMarker by remember { mutableStateOf<AppMapMarker?>(null) }
-    LaunchedEffect(routePoints, mapController, manageDataList, isActive, collectionRoutes, uiState.selectedCollectionRouteId) {
+
+    // 点位编辑：点地图上的编号标记就删掉那个点。
+    // 用 rememberUpdatedState 让回调始终读到最新的 uiState，而注册只做一次 ——
+    // 每次重组都注册会不断覆盖监听，行为很容易变得难以预测。
+    val onMarkerTap = rememberUpdatedState<(String) -> Unit> { title ->
+        if (uiState.isEditingRoutePoints) {
+            val index = routePointIndexFromTitle(title)
+            if (index != null && !viewModel.removeRoutePoint(index)) {
+                // 少于 2 个点就不再允许删了：再删这条路就没法模拟
+                Toast.makeText(context, R.string.route_point_edit_min_hint, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    LaunchedEffect(mapController) {
+        mapController?.setOnMarkerClickListener { title -> onMarkerTap.value(title) }
+    }
+
+    LaunchedEffect(routePoints, mapController, manageDataList, isActive, collectionRoutes, uiState.selectedCollectionRouteId, uiState.isEditingRoutePoints) {
         if (!isActive) return@LaunchedEffect
         val map = mapController ?: return@LaunchedEffect
         map.clear()
@@ -198,6 +231,12 @@ fun RouteTab(
                 idx == 0 -> MarkerType.GREEN
                 idx == routePoints.lastIndex && routePoints.size > 1 -> MarkerType.RED
                 else -> MarkerType.DEFAULT
+            }
+            // 编辑模式下不再显示"起点/终点"徽标：此时所有标记都必须是可解析的编号，
+            // 点击标记才能反查到该删哪个点（绿色/红色只用来区分首尾）
+            if (uiState.isEditingRoutePoints) {
+                map.addMarker(p.lat, p.lng, routePointMarkerTitle(idx), type)
+                return@forEachIndexed
             }
             if (uiState.useRealRoute && uiState.routePlanStage == RoutePlanStage.RUNNING && type == MarkerType.DEFAULT) {
                 return@forEachIndexed
@@ -320,8 +359,10 @@ fun RouteTab(
                     )
                 }
 
-                // 中心瞄准十字准心（选点阶段显示，搜索激活时隐藏）
-                if ((stage == RoutePlanStage.SELECTING || stage == RoutePlanStage.IDLE) && !searchActive) {
+                // 中心瞄准十字准心（选点阶段显示，搜索激活时隐藏；编辑点位也要靠它对准插入位置）
+                if ((stage == RoutePlanStage.SELECTING || stage == RoutePlanStage.IDLE || uiState.isEditingRoutePoints) &&
+                    !searchActive
+                ) {
                     Icon(
                         Icons.Rounded.AddLocationAlt,
                         contentDescription = null,
@@ -345,8 +386,62 @@ fun RouteTab(
                     )
                 }
 
+                // 真实轨迹录制中的实时统计卡片（与上面的路径点卡片互斥显示）
+                if (uiState.routeRecording.recording) {
+                    RouteRecordingCard(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 12.dp),
+                        pointCount = uiState.routeRecording.points,
+                        distanceM = uiState.routeRecording.distanceM,
+                        durationSec = uiState.routeRecording.durationSec,
+                        environmentSamples = uiState.routeRecording.environmentSamples,
+                        environmentTruncated = uiState.routeRecording.environmentTruncated,
+                        onStop = { viewModel.stopRouteRecording() }
+                    )
+                }
+
+                // 点位编辑模式提示卡：必须一眼看出"现在点标记是删除，不是添加"
+                if (uiState.isEditingRoutePoints) {
+                    // 1 起的插入位置；null = 末尾（默认）。每次添加成功后重置回末尾，
+                    // 保证"默认追加"这个行为不会被上一次的选择悄悄带偏
+                    var insertPos by remember { mutableStateOf<Int?>(null) }
+                    val effectiveInsertPos =
+                        (insertPos ?: (routePoints.size + 1)).coerceIn(1, routePoints.size + 1)
+                    RoutePointEditCard(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 12.dp),
+                        pointCount = routePoints.size,
+                        canRemove = viewModel.canRemoveRoutePoint(),
+                        insertPos = effectiveInsertPos,
+                        onInsertPosChange = { insertPos = it },
+                        onAddPoint = {
+                            val tLat = mapController?.cameraTargetLat
+                            val tLng = mapController?.cameraTargetLng
+                            if (tLat == null || tLng == null) {
+                                Toast.makeText(
+                                    context, R.string.route_point_edit_need_center, Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                // 插入序号 = 位置 - 1（0 起）；位置 = N+1 时正好是追加到末尾
+                                viewModel.insertRoutePoint(tLat, tLng, effectiveInsertPos - 1)
+                                insertPos = null
+                            }
+                        },
+                        onDone = {
+                            viewModel.exitRoutePointEditing()
+                            insertPos = null
+                        }
+                    )
+                }
+
                 // 顶部操作卡片：包含路径点统计与撤销操作（搜索激活时隐藏，避免与顶部搜索栏发生遮挡）
-                if (routePoints.isNotEmpty() && (stage == RoutePlanStage.IDLE || stage == RoutePlanStage.SELECTING) && !searchActive) {
+                if (routePoints.isNotEmpty() && (stage == RoutePlanStage.IDLE || stage == RoutePlanStage.SELECTING) &&
+                    !searchActive && !uiState.routeRecording.recording && !uiState.isEditingRoutePoints
+                ) {
                     Surface(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -434,6 +529,32 @@ fun RouteTab(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
+                        // 有至少两个点、且没在跑模拟时才可编辑：模拟中改点会让轨迹与当前进度对不上
+                        if (routePoints.size >= 2 && stage != RoutePlanStage.RUNNING) {
+                            RouteControlButton(
+                                icon = Icons.Rounded.EditLocationAlt,
+                                onClick = {
+                                    if (uiState.isEditingRoutePoints) {
+                                        viewModel.exitRoutePointEditing()
+                                    } else {
+                                        viewModel.enterRoutePointEditing()
+                                    }
+                                },
+                                tint = if (uiState.isEditingRoutePoints) ErrorRed else AccentBlue
+                            )
+                        }
+                        RouteControlButton(
+                            icon = Icons.Rounded.FiberManualRecord,
+                            onClick = {
+                                if (uiState.routeRecording.recording) {
+                                    viewModel.stopRouteRecording()
+                                } else {
+                                    viewModel.startRouteRecording()
+                                }
+                            },
+                            // 录制中用红色提示"正在采点"，避免误以为只是普通按钮
+                            tint = if (uiState.routeRecording.recording) ErrorRed else AccentBlue
+                        )
                         RouteControlButton(
                             icon = Icons.Rounded.Layers,
                             onClick = { showMapTypeDialog = true }
@@ -686,5 +807,96 @@ fun RouteTab(
             bottomBarHeight = bottomBarHeight,
             onDismiss = { showSavedRoutesDialog = false }
         )
+    }
+
+    // 录制结束后的命名保存框：必须显式选"保存""编辑点位"或"放弃"，点外面 / 返回键都不会悄悄丢掉轨迹。
+    // 编辑点位时先让位给编辑界面，编辑完这个框会自动回来（会话仍在 pendingRecordedRoute 里）
+    if (uiState.pendingRecordedRoute.size >= 2 && !uiState.isEditingRoutePoints) {
+        SaveRecordedRouteDialog(
+            viewModel = viewModel,
+            // 编辑过就以编辑后的点为准，否则框里的点数会和地图上看到的对不上
+            pointCount = if (uiState.recordedRouteEdited) routePoints.size else uiState.pendingRecordedRoute.size,
+            durationSec = uiState.routeRecording.durationSec,
+            environmentSamples = uiState.routeRecording.environmentSamples,
+            onEditPoints = { viewModel.editRecordedRoute() },
+            onDismiss = { }
+        )
+    }
+}
+
+/**
+ * 录制真实轨迹时的实时统计卡片：红点 + 点数 / 距离 / 时长 + 结束按钮。
+ * 手机多半揣在兜里，所以结束时既可以从这里点，也可以从通知栏点"结束录制"。
+ */
+@Composable
+private fun RouteRecordingCard(
+    modifier: Modifier = Modifier,
+    pointCount: Int,
+    distanceM: Double,
+    durationSec: Long,
+    environmentSamples: Int,
+    environmentTruncated: Boolean,
+    onStop: () -> Unit
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        shadowElevation = 8.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(ErrorRed)
+            )
+            Column {
+                Text(
+                    stringResource(R.string.route_record_title),
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    stringResource(
+                        R.string.route_record_stats,
+                        pointCount,
+                        formatDistance(distanceM),
+                        formatDuration(durationSec)
+                    ),
+                    fontSize = 12.sp,
+                    color = ErrorRed
+                )
+                // 环境数据是"顺手"采的，界面上必须看得见，否则用户没法判断录完的路线带不带环境
+                Text(
+                    text = if (environmentTruncated) {
+                        stringResource(R.string.route_record_env_truncated)
+                    } else {
+                        stringResource(R.string.route_record_env_stats, environmentSamples)
+                    },
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ErrorRed.copy(alpha = 0.14f))
+                    .noRippleClickable(onClick = onStop)
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+            ) {
+                Text(
+                    stringResource(R.string.route_record_stop),
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ErrorRed
+                )
+            }
+        }
     }
 }

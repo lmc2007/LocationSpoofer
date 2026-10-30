@@ -11,6 +11,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import com.vincenthzr.locationspoofer.ui.theme.AccentBlue
@@ -19,7 +20,8 @@ import com.vincenthzr.locationspoofer.ui.theme.noRippleClickable
 @Composable
 fun RouteControlButton(
     icon: ImageVector,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    tint: Color = AccentBlue
 ) {
     Box(
         modifier = Modifier
@@ -30,6 +32,6 @@ fun RouteControlButton(
             .noRippleClickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        Icon(icon, null, tint = AccentBlue, modifier = Modifier.size(22.dp))
+        Icon(icon, null, tint = tint, modifier = Modifier.size(22.dp))
     }
 }

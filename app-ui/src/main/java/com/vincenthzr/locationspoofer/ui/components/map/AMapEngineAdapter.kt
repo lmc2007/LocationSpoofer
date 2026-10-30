@@ -84,6 +84,14 @@ class AMapControllerImpl(
         }
     }
 
+    override fun setOnMarkerClickListener(onClick: (String) -> Unit) {
+        map.setOnMarkerClickListener { marker ->
+            onClick(marker.title ?: "")
+            // 消费掉事件：否则高德还会弹出它自己的信息窗，编辑点位时很碍事
+            true
+        }
+    }
+
     override fun animateCamera(lat: Double, lng: Double, zoom: Float?) {
         if (zoom != null) map.animateCamera(
             CameraUpdateFactory.newLatLngZoom(

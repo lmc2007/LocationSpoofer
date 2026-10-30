@@ -105,6 +105,13 @@ class BaiduMapControllerImpl(
         }
     }
 
+    override fun setOnMarkerClickListener(onClick: (String) -> Unit) {
+        map.setOnMarkerClickListener { marker ->
+            onClick(marker.title ?: "")
+            true
+        }
+    }
+
     override fun animateCamera(lat: Double, lng: Double, zoom: Float?) {
         val update = if (zoom != null) com.baidu.mapapi.map.MapStatusUpdateFactory.newLatLngZoom(
             LatLng(lat, lng), zoom

@@ -107,6 +107,13 @@ class GMapControllerImpl(
         }
     }
 
+    override fun setOnMarkerClickListener(onClick: (String) -> Unit) {
+        map.setOnMarkerClickListener { marker ->
+            onClick(marker.title ?: "")
+            true
+        }
+    }
+
     override fun animateCamera(lat: Double, lng: Double, zoom: Float?) {
         val wgs = gcj02ToWgs84(lat, lng)
         if (zoom != null) map.animateCamera(

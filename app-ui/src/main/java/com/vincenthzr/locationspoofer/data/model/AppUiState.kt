@@ -1,6 +1,7 @@
 package com.vincenthzr.locationspoofer.data.model
 
 import androidx.annotation.StringRes
+import com.vincenthzr.locationspoofer.data.repository.RouteRecordState
 import com.vincenthzr.locationspoofer.ui.R
 import com.vincenthzr.locationspoofer.utils.GaitTemplate
 import com.vincenthzr.locationspoofer.utils.AltitudeModel
@@ -76,6 +77,11 @@ data class AppState(
     /** 已录制步态模板的步频（步/分钟），null 表示尚未录制 */
     val gaitTemplateCadence: Int? = null,
     val gaitTemplateStrides: Int = 0,
+    /** 模板是否包含陀螺仪曲线（决定回放时是否同时伪造陀螺仪） */
+    val gaitTemplateHasGyro: Boolean = false,
+    /** 录制时的实际采样率（Hz），用于提示录音质量 */
+    val gaitTemplateSampleHz: Double = 0.0,
+    val gaitTemplateDurationSec: Double = 0.0,
     val useGaitTemplate: Boolean = false,
     val gaitRecording: GaitRecordingState = GaitRecordingState.Idle,
     val keepLastMapPosition: Boolean = true,
@@ -98,6 +104,23 @@ data class AppState(
     val searchResults: List<SavedLocation> = emptyList(),
     val simBearing: Float = 0f,
     val savedRoutes: List<SavedRoute> = emptyList(),
+    /** 真实轨迹录制状态（前台定位服务上报） */
+    val routeRecording: RouteRecordState = RouteRecordState(),
+    /** 刚录完、等待命名保存的轨迹；非空时界面弹保存框 */
+    val pendingRecordedRoute: List<RoutePoint> = emptyList(),
+    /**
+     * 点位编辑模式：地图上每个路点都变成可点击的编号标记，点一下删掉那个点，
+     * 折线随之重新连接。录制出来的轨迹有 GPS 跳点时用它清理。
+     */
+    val isEditingRoutePoints: Boolean = false,
+    /**
+     * 本次录制结果是否被编辑过。
+     *
+     * 编辑时会把录制点灌进 [routePoints]（编辑的永远只有这一份点），
+     * 保存时就必须知道"该用 routePoints 还是 pendingRecordedRoute"——
+     * 否则用户没编辑过、地图上又恰好有别的路线时，会把不相干的点存成这次录制的路线。
+     */
+    val recordedRouteEdited: Boolean = false,
     // 路线规划
     val routePoints: List<RoutePoint> = emptyList(),
     val routePlanStage: RoutePlanStage = RoutePlanStage.IDLE,

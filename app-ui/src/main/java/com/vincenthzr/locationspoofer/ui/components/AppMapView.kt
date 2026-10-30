@@ -30,6 +30,15 @@ interface AppMapController {
     )
 
     fun addMarker(lat: Double, lng: Double, title: String, type: MarkerType): AppMapMarker
+
+    /**
+     * 注册**全局** marker 点击回调，回调参数是 marker 的 title。
+     *
+     * 用全局监听而不是每个 marker 各自挂监听，是因为三个地图引擎（高德 / 百度 / 谷歌）里
+     * 只有全局监听是共有的；本项目给路线点画的 marker 的 title 就是它的序号（"1"…"N"），
+     * 所以按 title 反查即可。非路线点的 marker（如"当前位置"）title 解析不出数字，忽略即可。
+     */
+    fun setOnMarkerClickListener(onClick: (title: String) -> Unit)
     fun animateCamera(lat: Double, lng: Double, zoom: Float? = null)
     fun fitBounds(points: List<Pair<Double, Double>>, padding: Int)
     fun fitBounds(

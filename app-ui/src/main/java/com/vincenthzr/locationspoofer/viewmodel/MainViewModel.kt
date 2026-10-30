@@ -14,6 +14,7 @@ import com.vincenthzr.locationspoofer.vendor.VendorScheme
 import com.vincenthzr.locationspoofer.utils.GaitTemplate
 import com.vincenthzr.locationspoofer.data.motion.MotionController
 import com.vincenthzr.locationspoofer.data.repository.LocationRepository
+import com.vincenthzr.locationspoofer.data.repository.RouteRecordController
 import com.vincenthzr.locationspoofer.data.repository.SettingsRepository
 import com.vincenthzr.locationspoofer.data.repository.WifiRepository
 import com.vincenthzr.locationspoofer.data.state.SpoofingState
@@ -44,6 +45,7 @@ class MainViewModel(
     internal val wifiRepository: WifiRepository,
     internal val opencellidClient: OpenCellIdClient,
     internal val motionController: MotionController,
+    internal val routeRecordController: RouteRecordController,
     internal val context: Context
 ) : ViewModel() {
     internal var lastMapMoveTime = 0L
@@ -83,6 +85,8 @@ class MainViewModel(
             speedFluctuationPct = settingsRepository.speedFluctuationPct,
             gaitTemplateCadence = GaitTemplate.decode(settingsRepository.gaitTemplate)?.cadenceSpm,
             gaitTemplateStrides = GaitTemplate.decode(settingsRepository.gaitTemplate)?.strideCount ?: 0,
+            // 是否含陀螺仪曲线由模板本身决定（v1 老模板没有），重启后依然要能正确显示
+            gaitTemplateHasGyro = GaitTemplate.decode(settingsRepository.gaitTemplate)?.hasGyro == true,
             useGaitTemplate = settingsRepository.useGaitTemplate,
             keepLastMapPosition = settingsRepository.keepLastMapPosition,
             savedLocations = settingsRepository.getSavedLocations(),

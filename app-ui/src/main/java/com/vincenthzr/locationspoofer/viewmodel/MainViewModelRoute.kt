@@ -27,7 +27,9 @@ internal fun MainViewModel.enterRoutePlanning() {
         it.copy(
             routePlanStage = RoutePlanStage.SELECTING,
             selectedCollectionRouteId = null,
-            routePoints = emptyList()
+            routePoints = emptyList(),
+            isEditingRoutePoints = false,
+            recordedRouteEdited = false
         )
     }
 }
@@ -61,7 +63,9 @@ internal fun MainViewModel.restartSelectingPoints() {
         it.copy(
             routePoints = emptyList(),
             routePlanStage = RoutePlanStage.SELECTING,
-            selectedCollectionRouteId = null
+            selectedCollectionRouteId = null,
+            isEditingRoutePoints = false,
+            recordedRouteEdited = false
         )
     }
 }
@@ -316,7 +320,10 @@ private fun MainViewModel.startSimulationWithPoints(pointsToRun: List<RoutePoint
             latitudeInput = String.format("%.6f", startPoint.lat),
             longitudeInput = String.format("%.6f", startPoint.lng),
             routePlanStage = RoutePlanStage.RUNNING,
-            routePoints = pointsToRun
+            routePoints = pointsToRun,
+            // 模拟一开始编辑必须退出：否则模拟途中点编号标记还会删点，
+            // 而模拟用的正是这份点 —— 边跑边删等于把正在跑的路线改了
+            isEditingRoutePoints = false
         )
     }
 
@@ -362,6 +369,10 @@ private fun MainViewModel.startSimulationWithPoints(pointsToRun: List<RoutePoint
         motionController.onRouteStarted(pointsToRun, preset, _uiState.value.stopAtDestination, now, startPaused = !isLoop)
         // 悬浮摇杆只在手动模式下出现；停止模拟后它会随 MotionController 结束会话自行关闭
         if (!isLoop) locationRepository.setFloatingJoystickVisible(context, true)
+        // 与 stopRoutePlanning() 里的置 false 对称：isSpoofingActive 是持久化状态，
+        // 供 recoverAfterBoot 判断"上次是否在模拟"。只改 UI state 不落盘会让路线模式
+        // 在重启后丢失会话上下文（定点模式一直有写，路线模式这里是漏的）。
+        settingsRepository.isSpoofingActive = true
         _uiState.update {
             it.copy(isSpoofingActive = true)
         }
@@ -375,7 +386,9 @@ internal fun MainViewModel.cancelRoutePlanning() {
         it.copy(
             routePlanStage = RoutePlanStage.IDLE,
             routePoints = emptyList(),
-            routeRunMode = RouteRunMode.LOOP
+            routeRunMode = RouteRunMode.LOOP,
+            isEditingRoutePoints = false,
+            recordedRouteEdited = false
         )
     }
 }
@@ -393,7 +406,9 @@ internal fun MainViewModel.stopRoutePlanning() {
                 isSpoofingActive = false,
                 routePlanStage = RoutePlanStage.IDLE,
                 routePoints = emptyList(),
-                routeRunMode = RouteRunMode.LOOP
+                routeRunMode = RouteRunMode.LOOP,
+                isEditingRoutePoints = false,
+                recordedRouteEdited = false
             )
         }
     }
