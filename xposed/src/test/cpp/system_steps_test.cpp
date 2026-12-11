@@ -22,15 +22,25 @@ static std::mutex gateMutex;
 static std::condition_variable gate;
 static bool blockSend = false, sendEntered = false, blockEnable = false, enableEntered = false;
 static int registrationResult = 0;
+static bool sendInitialDetector = false;
 static int capture(void*, const ASensorEvent* events, size_t count, ASensorEvent*, const void*) {
     std::unique_lock<std::mutex> lock(gateMutex);
     if (blockSend) { sendEntered = true; gate.notify_all(); gate.wait(lock, [] { return !blockSend; }); }
     delivered.insert(delivered.end(), events, events + count);
     return 0;
 }
-static int authorize(void*, int, bool, int64_t, int64_t, int) {
+static int authorize(void* object, int, bool, int64_t, int64_t, int) {
     std::unique_lock<std::mutex> lock(gateMutex);
     if (blockEnable) { enableEntered = true; gate.notify_all(); gate.wait(lock, [] { return !blockEnable; }); }
+    if (sendInitialDetector && registrationResult == 0) {
+        lock.unlock();
+        ASensorEvent initial{}, scratch{};
+        initial.type = ASENSOR_TYPE_STEP_DETECTOR;
+        initial.sensor = 2;
+        initial.timestamp = testTime;
+        initial.data[0] = 1;
+        sendHook(object, &initial, 1, &scratch, nullptr);
+    }
     return registrationResult;
 }
 static void clearEvents() { delivered.clear(); }
@@ -69,7 +79,7 @@ int main() {
         assert(delivered[i].type == ASENSOR_TYPE_STEP_COUNTER);
         assert(delivered[i + 1].type == ASENSOR_TYPE_STEP_DETECTOR);
         assert(delivered[i].timestamp == delivered[i + 1].timestamp);
-        assert(delivered[i].u64.step_counter == 101 + i / 2);
+        assert(delivered[i].u64.step_counter == uint64_t(101 + i / 2));
         assert(delivered[i + 1].data[0] == 1.0f);
     }
     clearEvents();
@@ -129,5 +139,25 @@ int main() {
     assert(connections.empty() && delivered.empty());
     destructorHook(object, nullptr);
     assert(connectionUids.empty());
+    // A detector can be delivered synchronously by the real service during first registration.
+    // Its original subscription filter remains authoritative for authorization.
+    testTime += 1'000'000'000;
+    canPromote = true;
+    dispatchTick(true, {10042}, 0, {});
+    constructorHook(object, nullptr, 10042, nullptr, false, nullptr, nullptr);
+    sendInitialDetector = true;
+    assert(enableHook(object, 2, true, 0, 0, 0) == 0);
+    assert(delivered.size() == 1 && delivered[0].sensor == -1);
+    clearEvents();
+    sendInitialDetector = false;
+    destructorHook(object, nullptr);
+    // A non-target's synchronous initial event must keep the real handle.
+    constructorHook(object, nullptr, 10043, nullptr, false, nullptr, nullptr);
+    sendInitialDetector = true;
+    assert(enableHook(object, 2, true, 0, 0, 0) == 0);
+    assert(delivered.size() == 1 && delivered[0].sensor == 2);
+    clearEvents();
+    sendInitialDetector = false;
+    destructorHook(object, nullptr);
     puts("PASS: resume 100->102->103, paired timestamps, duplicate rejection, target isolation, metadata, denied registration, stop serialization, uninstall race, stale ticks, dead connections");
 }

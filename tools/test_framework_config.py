@@ -3,11 +3,18 @@
 Install a debug APK and its matching androidTest APK, enable the module, reboot,
 then start a stationary simulation before running this script.
 """
+import argparse
 import subprocess
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--test-package", default="com.vincenthzr.locationspoofer.dev.test")
+parser.add_argument("--serial", help="ADB device serial; otherwise uses ANDROID_SERIAL/default device")
+args = parser.parse_args()
+adb = ["adb"] + (["-s", args.serial] if args.serial else [])
+
 result = subprocess.run(
-    ["adb", "shell", "am", "instrument", "-w",
-     "com.vincenthzr.locationspoofer.test/com.vincenthzr.locationspoofer.SystemFilesInstrumentation"],
+    adb + ["shell", "am", "instrument", "-w",
+     args.test_package + "/com.vincenthzr.locationspoofer.SystemFilesInstrumentation"],
     text=True, capture_output=True,
 )
 print(result.stdout, end="")

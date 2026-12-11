@@ -287,19 +287,7 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                 }
 
                 if (mockWifi && wifiObj != null) {
-                    val isConnected = wifiObj.optBoolean("isConnected", false)
-                    val connectedWifi = if (isConnected) wifiObj.optJSONObject("connectedWifi") else null
-                    if (connectedWifi != null) {
-                        addFakeScanResult(connectedWifi)
-                    }
-
-                    val nearbyArray = wifiObj.optJSONArray("nearbyWifi")
-                    if (nearbyArray != null) {
-                        for (i in 0 until nearbyArray.length()) {
-                            val wifi = nearbyArray.getJSONObject(i)
-                            addFakeScanResult(wifi)
-                        }
-                    }
+                    wifiScanEntries(wifiObj).forEach(::addFakeScanResult)
                 }
 
                 // 若没有采集或设置 Wi-Fi 列表，按坐标 Hash 稳定生成 5 个虚拟热点（仅在开关开启时兜底）

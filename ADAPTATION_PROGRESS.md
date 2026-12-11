@@ -21,7 +21,7 @@
 | 系统 | 适配器 | 状态 | 已验证的系统版本 | 备注 |
 |---|---|---|---|---|
 | 小米 HyperOS / MIUI | `HyperOsVendor` | ✅ | HyperOS 4、HyperOS 3 | HyperOS 4 为完整实测；HyperOS 3（REDMI K90 Ultra / OS3.0.308.0.WHPCNXM）实测 global 定位注入可用，其余组件未逐一复验，见 [#74](https://github.com/HuangZhuoRui/LocationSpoofer/issues/74) |
-| OPPO ColorOS / 一加 OxygenOS | `ColorOs16Vendor`（API 36）/ `ColorOsVendor` | ⚠️ | ColorOS 16 / Android 16 | PJX110 部分实测；电话与蓝牙通过，持续定位及运动应用仍待复测；OxygenOS 未验证。见 [范围与截图](docs/adaptation/coloros16.md) |
+| OPPO ColorOS / 一加 OxygenOS | `ColorOs17Vendor`（API 37）/ `ColorOs16Vendor`（API 36）/ `ColorOsVendor` | ⚠️ | ColorOS 16 / Android 16、ColorOS 17 / Android 17 | 两代均为部分实测；ColorOS17 PKR110 独立探针定位、Wi-Fi、LTE、普通 BLE 和原生步频长测已有结果，12月11日原生计步和运动生命周期、卫星/NMEA分项已通过。最终修订包传感器、卫星/NMEA、定位、LTE和BLE联合真机检查通过。OxygenOS 未验证。见 [16 范围](docs/adaptation/coloros16.md)、[17 验收记录](docs/adaptation/coloros17.md) |
 | 三星 One UI | `OneUiVendor` | ❔ | — | 同上 |
 | vivo OriginOS、荣耀 MagicOS、魅族 Flyme 等 | 无（落到 `AospVendor`） | ❔ | — | 尚无专用适配器 |
 | 原生 AOSP / 类原生 | `AospVendor` | ❔ | — | 基线适配器，尚无实机验证记录 |
@@ -51,6 +51,20 @@
 | 蓝牙 | ✅ | 普通/PendingIntent、地址过滤、批量、主动刷新、发现/丢失、目标切换 |
 | 原生传感器 | ❔ | 本评审分支不包含；独立分支评审与验证 |
 
+### 按组件（ColorOS 17，PKR110）
+
+以下为未提交开发构建的独立客户端探针结果，探针不在 Xposed 作用域内；不同构建的证据不可混用。完整 APK 哈希和剩余范围见 [验收记录](docs/adaptation/coloros17.md)。
+
+| 组件 | 状态 | 验证范围 |
+|---|---|---|
+| 定位 | ⚠️ | 缓存/单次/连续/PendingIntent、海拔及停止回调已有实测。12月8日粗略权限、取消、超时与无权限拒绝通过。最终构建已在新system_server实例中完成联合定位复验 |
+| Wi-Fi | ⚠️ | 修复版连接信息、扫描去重、非目标隔离通过；关闭与恢复未验证 |
+| LTE | ⚠️ | 修复版缓存/异步/监听 MCC460、MNC01、基站字段及非目标隔离通过；多用户未验证 |
+| BLE | ⚠️ | 普通回调、PendingIntent、地址过滤、flush及停止已有结果。12月8日周期批量、发现丢失、目标移除恢复与权限检查通过。最终构建与原生传感器、卫星联合及目标切换复验通过 |
+| 卫星/NMEA | ⚠️ | 4/20/32颗矩阵、报文坐标/校验和/分页、目标移除恢复及权限检查通过。定位附加卫星数一致性及修订后联合复验通过 |
+| 原生传感器 | ⚠️ | 修复版干净启动后120/165/190SPM严格计步检查通过，暂停/恢复/停止、目标移除/恢复、加速度/线性/重力/旋转矢量及模板陀螺仪分项通过。最终包联合复验、69秒连续订阅生命周期通过，四种航向通道与生产引擎一致 |
+| 热重载与稳定性 | ⚠️ | 两轮三进程热重载及原生保护通过。连接中断期间发生系统运行时重启，原因未归属。恢复后最终包联合复验PID27040稳定。用户已取消锁屏长测 |
+
 ### 实测设备
 
 | 设备 | 系统版本 | 验证日期 | 备注 |
@@ -58,6 +72,7 @@
 | 小米 17 Pro Max | HyperOS 4 | 2026-09 | 全局方案开发与验证机 |
 | REDMI K90 Ultra (M332BF / warsaw) | HyperOS 3 / OS3.0.308.0.WHPCNXM / Android 16 | 2026-09 | KernelSU (ksud 4.2.0) + LSPosed v2.2.0（7854），global v3.0.0-beta-2 (arm64-v8a)；实测定位注入可用（`getLastLocation` provider=fused/network），其余组件未逐一复验，见 [#74](https://github.com/HuangZhuoRui/LocationSpoofer/issues/74) |
 | PJX110 | ColorOS 16 / PJX110_16.0.1.301 / Android 16 | 2026-09 | LSPosed IT 2.1.1（7846），仅限上述部分验证 |
+| PKR110（一加 Ace 5 Pro） | ColorOS 17 / PKR110_17.0.0.101(CN01) / Android 17 | 2026-12 | KernelSU + LSPosed 2.2.2（7954）/ API102；独立 .coloros17 测试包，仅限上述部分验证 |
 
 ---
 

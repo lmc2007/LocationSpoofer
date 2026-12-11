@@ -3,6 +3,7 @@ package com.vincenthzr.locationspoofer.xposed.hooks
 import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.os.Build
+import com.vincenthzr.locationspoofer.vendor.VendorProfile
 import android.os.SystemClock
 import com.vincenthzr.locationspoofer.xposed.LocationHooker
 import com.vincenthzr.locationspoofer.xposed.diagnostics.HookStatus
@@ -44,9 +45,6 @@ internal class SystemStepHooker(private val module: LocationHooker) : AutoClosea
     private var ready = false
     private var nativeSkippedLogged = false
     private var lastInitAttempt = 0L
-    private var allowed = IntArray(0)
-    private var lastTargets = 0L
-    private var lastPolicy = ""
     private var lastLog = 0L
 
     private var previousPhase = Double.NaN
@@ -56,13 +54,16 @@ internal class SystemStepHooker(private val module: LocationHooker) : AutoClosea
 
     @Synchronized
     fun install(): Boolean {
-        if (Build.VERSION.SDK_INT != 36 || !Build.SUPPORTED_ABIS.contains("arm64-v8a")) {
+        if (!SystemSensorCompatibility.supports(VendorProfile.current, Build.SUPPORTED_ABIS)) {
             log("disabled: unsupported sensor ABI")
             return false
         }
         if (!started.compareAndSet(false, true)) return true
         executor.scheduleWithFixedDelay(
-            { runCatching { update() }.onFailure { log("update failed: $it") } },
+            { runCatching { update() }.onFailure {
+                if (ready) runCatching { SystemStepNative.tick(false, IntArray(0), 0L, LongArray(0)) }
+                log("update failed: $it")
+            } },
             0L, 20L, TimeUnit.MILLISECONDS
         )
         return true
@@ -136,14 +137,7 @@ internal class SystemStepHooker(private val module: LocationHooker) : AutoClosea
         if (!ready && !initialize()) return
 
         val elapsed = SystemClock.elapsedRealtime()
-        val policy = "${config.optBoolean("active")}|${config.optBoolean("system_hook_global_mode")}|${config.optJSONArray("system_hook_packages")}"
-        if (elapsed - lastTargets >= 500L || policy != lastPolicy) {
-            allowed = SystemStepNative.uids()
-                .filter { uid -> SystemHookUtils.isTargetCaller(null, null, config, uid) }
-                .toIntArray()
-            lastTargets = elapsed
-            lastPolicy = policy
-        }
+        val allowed = SystemSensorTargets.shared.resolve(config, SystemStepNative.uids())
 
         val wallMs = System.currentTimeMillis()
         val elapsedNs = SystemClock.elapsedRealtimeNanos()

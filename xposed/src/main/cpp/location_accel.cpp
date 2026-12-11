@@ -1,4 +1,5 @@
 #include "motion_gait.h"
+#include "sensor_connection_abi.h"
 #include <jni.h>
 #include <android/log.h>
 #include <android/sensor.h>
@@ -21,25 +22,16 @@
 namespace {
 
 constexpr const char* kTag = "LS-SystemAccel";
-// Resolve ABI signatures at runtime; never use firmware-specific code or object offsets.
-constexpr const char* kSendEventsSymbol =
-    "_ZN7android13SensorService21SensorEventConnection10sendEventsEPK15sensors_event_tmPS2_PKNS_2wpIKS1_EE";
-constexpr const char* kConstructorSymbol =
-    "_ZN7android13SensorService21SensorEventConnectionC1ERKNS_2spIS0_EEjNS_7String8EbRKNS_8String16ES9_";
-constexpr const char* kConstructorAlternateSymbol =
-    "_ZN7android13SensorService21SensorEventConnectionC2ERKNS_2spIS0_EEjNS_7String8EbRKNS_8String16ES9_";
-constexpr const char* kDestructorSymbol =
-    "_ZN7android13SensorService21SensorEventConnectionD2Ev";
-constexpr const char* kDestructorAlternateSymbol =
-    "_ZN7android13SensorService21SensorEventConnectionD1Ev";
-// 无第三个参数（不带 mapFlushEventsToConnections）的历史重载，某些固件只导出这个
-constexpr const char* kSendEventsShortSymbol =
-    "_ZN7android13SensorService21SensorEventConnection10sendEventsEPK15sensors_event_tmPS2_";
-// String8 is a non-trivial C++ value, passed indirectly under the arm64 C++ ABI.
-using ConstructorFn = void (*)(void*, const void*, uint32_t, void*, bool, const void*, const void*);
-using DestructorFn = void (*)(void*, const void*);
+namespace abi = sensor_connection_abi;
+using ConstructorFn = abi::Constructor;
+using DestructorFn = abi::DestructorBase;
 ConstructorFn originalConstructor = nullptr;
+abi::ConstructorPid originalConstructorPid = nullptr;
+abi::ConstructorBase originalConstructorBase = nullptr;
 DestructorFn originalDestructor = nullptr;
+abi::DestructorComplete originalDestructorComplete = nullptr;
+abi::DestructorComplete originalDestructorDeleting = nullptr;
+uint64_t generation = 0; // guarded by stateMutex
 std::unordered_map<void*, int> connectionUids;
 struct InstalledHook { void* address; void* stub; };
 std::vector<InstalledHook> installedHooks;
@@ -51,9 +43,17 @@ struct NativeAPIEntries;
 //     sensors_event_t const* buffer, size_t numEvents, sensors_event_t* scratch,
 //     wp<SensorEventConnection const> const* mapFlushEventsToConnections)
 // sensors_event_t and ASensorEvent are ABI-identical in SensorService.
-using SendEventsFn = int32_t (*)(void*, const ASensorEvent*, size_t, ASensorEvent*, const void*);
+using SendEventsFn = abi::Send;
 
 SendEventsFn originalSendEvents = nullptr;
+abi::SendShort originalSendShort = nullptr;
+abi::SendKind sendKind = abi::SendKind::WithFlush;
+int32_t callOriginalSend(void* self, const ASensorEvent* events, size_t count,
+                         ASensorEvent* scratch, const void* flushMap) {
+    if (sendKind == abi::SendKind::WithoutFlush)
+        return originalSendShort ? originalSendShort(self, events, count, scratch) : -1;
+    return originalSendEvents ? originalSendEvents(self, events, count, scratch, flushMap) : -1;
+}
 void* hookedSendEvents = nullptr;
 
 std::atomic<bool> installed{false};
@@ -99,19 +99,48 @@ int connectionUid(void* connection) {
     return found == connectionUids.end() ? -1 : found->second;
 }
 
+abi::ConstructionTicket beginConstruction() {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    return {generation, installed.load()};
+}
+void finishConstruction(void* self, uint32_t uid, abi::ConstructionTicket ticket) {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (ticket.active && installed.load() && ticket.generation == generation)
+        connectionUids[self] = static_cast<int>(uid);
+}
 void constructorHook(void* self, const void* service, uint32_t uid, void* packageName,
                      bool wakeUp, const void* opPackageName, const void* attributionTag) {
+    const auto ticket = beginConstruction();
     originalConstructor(self, service, uid, packageName, wakeUp, opPackageName, attributionTag);
-    std::lock_guard<std::mutex> lock(stateMutex);
-    if (installed.load()) connectionUids[self] = static_cast<int>(uid);
+    finishConstruction(self, uid, ticket);
 }
-
+void constructorPidHook(void* self, const void* service, uint32_t uid, int32_t pid,
+                        void* packageName, bool wakeUp, const void* opPackage, const void* attribution) {
+    const auto ticket = beginConstruction();
+    originalConstructorPid(self, service, uid, pid, packageName, wakeUp, opPackage, attribution);
+    finishConstruction(self, uid, ticket);
+}
+void constructorBaseHook(void* self, const void* vtt, const void* service, uint32_t uid,
+                         void* packageName, bool wakeUp, const void* opPackage, const void* attribution) {
+    const auto ticket = beginConstruction();
+    originalConstructorBase(self, vtt, service, uid, packageName, wakeUp, opPackage, attribution);
+    finishConstruction(self, uid, ticket);
+}
+void forgetConnection(void* self) {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    connectionUids.erase(self);
+}
 void destructorHook(void* self, const void* vtt) {
-    {
-        std::lock_guard<std::mutex> lock(stateMutex);
-        connectionUids.erase(self);
-    }
+    forgetConnection(self);
     originalDestructor(self, vtt);
+}
+void destructorCompleteHook(void* self) {
+    forgetConnection(self);
+    originalDestructorComplete(self);
+}
+void destructorDeletingHook(void* self) {
+    forgetConnection(self);
+    originalDestructorDeleting(self);
 }
 
 void observeUid(int uid) {
@@ -226,11 +255,7 @@ int32_t sendEventsHook(
         size_t count,
         ASensorEvent* scratch,
         const void* flushMap) {
-    if (originalSendEvents == nullptr || events == nullptr || count == 0) {
-        return originalSendEvents
-            ? originalSendEvents(self, events, count, scratch, flushMap)
-            : -1;
-    }
+    if (events == nullptr || count == 0) return callOriginalSend(self, events, count, scratch, flushMap);
 
     const int uid = connectionUid(self);
     observeUid(uid);
@@ -257,17 +282,17 @@ int32_t sendEventsHook(
     if (seenHeading) diagSeenHeading.fetch_add(1, std::memory_order_relaxed);
 
     if (!seenAccel && !seenLinear && !seenGravity && !seenGyro && !seenHeading) {
-        return originalSendEvents(self, events, count, scratch, flushMap);
+        return callOriginalSend(self, events, count, scratch, flushMap);
     }
 
     if (!enabled.load(std::memory_order_relaxed) || uid <= 1000 || !isTargetUid(uid)) {
         diagPassthroughUntargeted.fetch_add(1, std::memory_order_relaxed);
-        return originalSendEvents(self, events, count, scratch, flushMap);
+        return callOriginalSend(self, events, count, scratch, flushMap);
     }
 
     const double speed = speedMs.load(std::memory_order_relaxed);
     if (!(speed > 0.1) || !std::isfinite(speed)) {
-        return originalSendEvents(self, events, count, scratch, flushMap);
+        return callOriginalSend(self, events, count, scratch, flushMap);
     }
     const int64_t now = nowNs();
     motion_gait::Parameters gait;
@@ -278,7 +303,7 @@ int32_t sendEventsHook(
     // A stalled config worker must not leave a permanently moving sensor stream.
     if (now - gait.anchorNs > 1500000000LL || !std::isfinite(gait.steps) ||
         !std::isfinite(gait.cadence) || gait.cadence <= 0) {
-        return originalSendEvents(self, events, count, scratch, flushMap);
+        return callOriginalSend(self, events, count, scratch, flushMap);
     }
 
     std::vector<ASensorEvent> copy(events, events + count);
@@ -338,9 +363,13 @@ int32_t sendEventsHook(
         // sendEvents() is already scoped to one SensorEventConnection, so the
         // private copy can only affect this target client. Other apps receive the
         // original sensor buffer through their own connection.
-        return originalSendEvents(self, copy.data(), copy.size(), scratch, flushMap);
+        return callOriginalSend(self, copy.data(), copy.size(), scratch, flushMap);
     }
-    return originalSendEvents(self, events, count, scratch, flushMap);
+    return callOriginalSend(self, events, count, scratch, flushMap);
+}
+
+int32_t sendEventsShortHook(void* self, const ASensorEvent* events, size_t count, ASensorEvent* scratch) {
+    return sendEventsHook(self, events, count, scratch, nullptr);
 }
 
 bool removeInstalledHooks() {
@@ -403,40 +432,48 @@ bool installHooks() {
         return nullptr;
     };
 
-    hookedSendEvents = resolve("sendEvents", {
-        {library, kSendEventsSymbol},
-        {library, kSendEventsShortSymbol},
-        {sensorLibrary, kSendEventsSymbol},
-        {extLibrary, kSendEventsSymbol},
-    });
-    void* constructor = resolve("ctor", {
-        {library, kConstructorSymbol},
-        {library, kConstructorAlternateSymbol},
-        {extLibrary, kConstructorSymbol},
-    });
-    void* destructor = resolve("dtor", {
-        {library, kDestructorSymbol},
-        {library, kDestructorAlternateSymbol},
-        {extLibrary, kDestructorSymbol},
-    });
+    auto resolveOne = [&](const char* role, const char* symbol) {
+        return resolve(role, {{library, symbol}, {sensorLibrary, symbol}, {extLibrary, symbol}});
+    };
+    const auto send = abi::resolveSend(resolveOne);
+    const auto constructor = abi::resolveConstructor(resolveOne);
+    const auto destructor = abi::resolveDestructor(resolveOne);
+    hookedSendEvents = send.address;
     shadowhook_dlclose(library);
     if (extLibrary != nullptr) shadowhook_dlclose(extLibrary);
     if (sensorLibrary != nullptr) shadowhook_dlclose(sensorLibrary);
-    if (hookedSendEvents == nullptr || constructor == nullptr || destructor == nullptr) {
+    if (hookedSendEvents == nullptr || constructor.address == nullptr || !destructor) {
         __android_log_print(ANDROID_LOG_WARN, kTag,
             "Native sensors disabled: required SensorEventConnection ABI symbols unavailable "
-            "(sendEvents=%d ctor=%d dtor=%d)", hookedSendEvents != nullptr, constructor != nullptr,
-            destructor != nullptr);
+            "(sendEvents=%d ctor=%d dtor=%d)", hookedSendEvents != nullptr, constructor.address != nullptr,
+            bool(destructor));
         return false;
     }
     // Existing connections without a captured UID pass through. New connections are tracked
     // without reading private object fields; destruction removes entries before address reuse.
-    if (!addHook(destructor, reinterpret_cast<void*>(destructorHook),
-                 reinterpret_cast<void**>(&originalDestructor)) ||
-        !addHook(constructor, reinterpret_cast<void*>(constructorHook),
-                 reinterpret_cast<void**>(&originalConstructor)) ||
-        !addHook(hookedSendEvents, reinterpret_cast<void*>(sendEventsHook),
-                 reinterpret_cast<void**>(&originalSendEvents))) {
+    sendKind = send.kind;
+    auto installDestructors = [&] {
+        if (destructor.base)
+            return addHook(destructor.base, reinterpret_cast<void*>(destructorHook), reinterpret_cast<void**>(&originalDestructor));
+        if (!addHook(destructor.complete, reinterpret_cast<void*>(destructorCompleteHook), reinterpret_cast<void**>(&originalDestructorComplete))) return false;
+        return destructor.deleting == destructor.complete ||
+            addHook(destructor.deleting, reinterpret_cast<void*>(destructorDeletingHook), reinterpret_cast<void**>(&originalDestructorDeleting));
+    };
+    auto installConstructor = [&] {
+        switch (constructor.kind) {
+            case abi::ConstructorKind::C1Legacy:
+                return addHook(constructor.address, reinterpret_cast<void*>(constructorHook), reinterpret_cast<void**>(&originalConstructor));
+            case abi::ConstructorKind::C1Pid:
+                return addHook(constructor.address, reinterpret_cast<void*>(constructorPidHook), reinterpret_cast<void**>(&originalConstructorPid));
+            case abi::ConstructorKind::C2Legacy:
+                return addHook(constructor.address, reinterpret_cast<void*>(constructorBaseHook), reinterpret_cast<void**>(&originalConstructorBase));
+            default: return false;
+        }
+    };
+    if (!installDestructors() || !installConstructor() ||
+        !(send.kind == abi::SendKind::WithFlush
+            ? addHook(send.address, reinterpret_cast<void*>(sendEventsHook), reinterpret_cast<void**>(&originalSendEvents))
+            : addHook(send.address, reinterpret_cast<void*>(sendEventsShortHook), reinterpret_cast<void**>(&originalSendShort)))) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "Native sensor hook installation failed");
         removeInstalledHooks();
         return false;
@@ -451,6 +488,7 @@ void resetState() {
     speedMs.store(0.0, std::memory_order_relaxed);
     simulatedSteps.store(2350, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(stateMutex);
+    ++generation;
     targetUids.clear();
     observedUids.clear();
     connectionUids.clear();

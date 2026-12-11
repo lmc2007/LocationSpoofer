@@ -1,3 +1,4 @@
+#include "sensor_connection_abi.h"
 #include <jni.h>
 #include <android/log.h>
 #include <android/sensor.h>
@@ -25,13 +26,27 @@ static_assert(offsetof(ASensorEvent, u64.step_counter) == 24, "Step counter payl
 static std::atomic<bool> installed{false};
 static std::vector<void*> hookStubs;
 static std::unordered_map<void*, int> connectionUids;
-using Constructor = void (*)(void*, const void*, uint32_t, void*, bool, const void*, const void*);
+namespace abi = sensor_connection_abi;
+using Constructor = abi::Constructor;
 static Constructor originalConstructor;
+static abi::ConstructorPid originalConstructorPid;
+static abi::ConstructorBase originalConstructorBase;
+static abi::DestructorComplete originalDestructorComplete;
+static abi::DestructorComplete originalDestructorDeleting;
 static void (*originalDestructor)(void*, const void*);
-using Send = int (*)(void*, const ASensorEvent*, size_t, ASensorEvent*, const void*);
-using Enable = int (*)(void*, int, bool, int64_t, int64_t, int);
+using Send = abi::Send;
+using Enable = abi::Enable;
 static Send originalSend;
 static Enable originalEnable;
+static abi::SendShort originalSendShort;
+static abi::SendKind sendKind = abi::SendKind::WithFlush;
+static abi::EnableExtra originalEnableExtra;
+static abi::EnableKind enableKind = abi::EnableKind::Plain;
+static int callOriginalSend(void* object, const ASensorEvent* input, size_t count,
+                            ASensorEvent* scratch, const void* flushMap) {
+    if (sendKind == abi::SendKind::WithoutFlush) return originalSendShort(object,input,count,scratch);
+    return originalSend(object,input,count,scratch,flushMap);
+}
 static void* (*createWeak)(void*, const void*);
 static void (*decWeak)(void*, const void*);
 static bool (*promote)(void*, const void*);
@@ -93,13 +108,34 @@ static bool activeLocked(int uid) {
     return installed.load() && enabled && nowNs() < deadlineNs && targets.count(uid);
 }
 
+static abi::ConstructionTicket beginConstruction() {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    return {generation, installed.load()};
+}
+static void finishConstruction(void* self, uint32_t uid, abi::ConstructionTicket ticket) {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (ticket.active && installed.load() && ticket.generation == generation)
+        connectionUids[self] = int(uid);
+}
 static void constructorHook(void* self, const void* service, uint32_t uid, void* packageName,
                             bool wakeUp, const void* opPackage, const void* attribution) {
+    const auto ticket = beginConstruction();
     originalConstructor(self, service, uid, packageName, wakeUp, opPackage, attribution);
-    std::lock_guard<std::mutex> lock(stateMutex);
-    if (installed.load()) connectionUids[self] = int(uid);
+    finishConstruction(self, uid, ticket);
 }
-static void destructorHook(void* self, const void* vtt) {
+static void constructorPidHook(void* self, const void* service, uint32_t uid, int32_t pid,
+                               void* packageName, bool wakeUp, const void* opPackage, const void* attribution) {
+    const auto ticket = beginConstruction();
+    originalConstructorPid(self, service, uid, pid, packageName, wakeUp, opPackage, attribution);
+    finishConstruction(self, uid, ticket);
+}
+static void constructorBaseHook(void* self, const void* vtt, const void* service, uint32_t uid,
+                                void* packageName, bool wakeUp, const void* opPackage, const void* attribution) {
+    const auto ticket = beginConstruction();
+    originalConstructorBase(self, vtt, service, uid, packageName, wakeUp, opPackage, attribution);
+    finishConstruction(self, uid, ticket);
+}
+static void forgetConnection(void* self) {
     std::shared_ptr<Connection> removed;
     {
         std::lock_guard<std::mutex> lock(stateMutex);
@@ -108,10 +144,21 @@ static void destructorHook(void* self, const void* vtt) {
         if (it != connections.end()) { removed = std::move(it->second); connections.erase(it); }
     }
     removed.reset();
+}
+static void destructorHook(void* self, const void* vtt) {
+    forgetConnection(self);
     originalDestructor(self, vtt);
 }
+static void destructorCompleteHook(void* self) {
+    forgetConnection(self);
+    originalDestructorComplete(self);
+}
+static void destructorDeletingHook(void* self) {
+    forgetConnection(self);
+    originalDestructorDeleting(self);
+}
 
-static int enableHook(void* object, int handle, bool on, int64_t period, int64_t latency, int flags) {
+static int enableCommon(void* object, int handle, bool on, int64_t period, int64_t latency, int flags, bool extra) {
     std::shared_ptr<Connection> registering;
     std::shared_ptr<Connection> removed;
     uint64_t registrationGeneration;
@@ -121,21 +168,32 @@ static int enableHook(void* object, int handle, bool on, int64_t period, int64_t
         auto known = connectionUids.find(object);
         int uid = known == connectionUids.end() ? -1 : known->second;
         if (installed.load() && on && sensorTypes.count(handle) && uid % 100000 >= 10000 && uid % 100000 < 90000) {
-            auto& entry = connections[object];
-            if (!entry) entry = std::make_shared<Connection>(object, uid);
-            registering = entry;
-            ++entry->pendingRegistrations;
+            auto it = connections.find(object);
+            if (it != connections.end()) registering = it->second;
+            else {
+                auto candidate = std::make_shared<Connection>(object, uid);
+                // Failure must pass through the very first real batch, before any tick.
+                if (candidate->weak) {
+                    registering = std::move(candidate);
+                    connections.emplace(object, registering);
+                }
+            }
+            if (registering) ++registering->pendingRegistrations;
         }
     }
     // Always let the real service authorize and complete registration first.
-    // The provisional entry only observes its initial real counter; no subscriptions yet.
-    int result = originalEnable(object, handle, on, period, latency, flags);
+    // The provisional entry records the real counter and suppresses targeted step data.
+    // Original sendEvents still applies subscription and permission checks.
+    int result = enableKind == abi::EnableKind::ExtraBool
+        ? originalEnableExtra(object, handle, on, period, latency, flags, extra)
+        : originalEnable(object, handle, on, period, latency, flags);
     std::lock_guard<std::mutex> lock(stateMutex);
     if (!installed.load() || registrationGeneration != generation) return result;
     if (registering) {
         --registering->pendingRegistrations;
-        if (result != 0 && registering->handles.empty() && registering->pendingRegistrations == 0)
-            connections.erase(object);
+        auto current = connections.find(object);
+        if (result != 0 && registering->handles.empty() && registering->pendingRegistrations == 0 &&
+            current != connections.end() && current->second == registering) connections.erase(current);
     }
     if (result != 0) return result;
     if (!sensorTypes.count(handle)) return result;
@@ -143,8 +201,11 @@ static int enableHook(void* object, int handle, bool on, int64_t period, int64_t
     int uid = known == connectionUids.end() ? -1 : known->second;
     if (uid % 100000 < 10000 || uid % 100000 >= 90000) return result;
     if (on) {
-        auto& entry = connections[object];
-        if (!entry) entry = std::make_shared<Connection>(object, uid);
+        auto current = connections.find(object);
+        // Do not resurrect a failed/dead weak reference or a previous object at this address.
+        if (!registering || current == connections.end() || current->second != registering ||
+            registering->uid != uid || !registering->weak) return result;
+        auto& entry = current->second;
         if (entry->handles.insert(handle).second && sensorTypes.at(handle) == ASENSOR_TYPE_STEP_COUNTER)
             entry->announceCounter = true;
         entry->registeredNs = nowNs();
@@ -162,16 +223,24 @@ static int enableHook(void* object, int handle, bool on, int64_t period, int64_t
     return result;
 }
 
+static int enableHook(void* object, int handle, bool on, int64_t period, int64_t latency, int flags) {
+    return enableCommon(object,handle,on,period,latency,flags,false);
+}
+static int enableExtraHook(void* object, int handle, bool on, int64_t period, int64_t latency, int flags, bool extra) {
+    return enableCommon(object,handle,on,period,latency,flags,extra);
+}
+
 static int sendHook(void* object, const ASensorEvent* input, size_t count,
                     ASensorEvent* scratch, const void* flushMap) {
-    if (!input || count == 0 || count > 4096) return originalSend(object, input, count, scratch, flushMap);
+    if (!input || count == 0 || count > 4096) return callOriginalSend(object, input, count, scratch, flushMap);
     bool replace = false;
     {
         std::lock_guard<std::mutex> lock(stateMutex);
         auto it = connections.find(object);
         if (it != connections.end()) {
             auto& state = *it->second;
-            replace = activeLocked(state.uid) && !state.handles.empty();
+            replace = state.weak && activeLocked(state.uid) &&
+                (!state.handles.empty() || state.pendingRegistrations > 0);
             for (size_t i=0; i<count; ++i) {
                 if (input[i].type == ASENSOR_TYPE_STEP_COUNTER && (!replace || !state.counterKnown)) {
                     state.realCounter = input[i].u64.step_counter;
@@ -183,7 +252,7 @@ static int sendHook(void* object, const ASensorEvent* input, size_t count,
     // Never change metadata, flush mapping indexes, other sensors or untargeted clients.
     // This path normally has scratch (service filtering). If it doesn't, pass through.
     if (!replace || !scratch || !input || count == 0 || count > 4096)
-        return originalSend(object, input, count, scratch, flushMap);
+        return callOriginalSend(object, input, count, scratch, flushMap);
     std::vector<ASensorEvent> filtered(input, input + count);
     uint64_t removed = 0;
     for (auto& event : filtered) {
@@ -193,9 +262,13 @@ static int sendHook(void* object, const ASensorEvent* input, size_t count,
         }
     }
     if (removed) { std::lock_guard<std::mutex> lock(stateMutex); suppressed += removed; }
-    return originalSend(object, filtered.data(), count, scratch, flushMap);
+    return callOriginalSend(object, filtered.data(), count, scratch, flushMap);
 }
 
+
+static int sendShortHook(void* object,const ASensorEvent* input,size_t count,ASensorEvent* scratch) {
+    return sendHook(object,input,count,scratch,nullptr);
+}
 
 EXPORT jboolean Java_com_vincenthzr_locationspoofer_xposed_hooks_SystemStepNative_install(
         JNIEnv* env, jclass, jintArray handles, jintArray types) {
@@ -247,24 +320,13 @@ EXPORT jboolean Java_com_vincenthzr_locationspoofer_xposed_hooks_SystemStepNativ
         return nullptr;
     };
 
-    void* send = resolve("sendEvents", {
-        {library, "_ZN7android13SensorService21SensorEventConnection10sendEventsEPK15sensors_event_tmPS2_PKNS_2wpIKS1_EE"},
-        {library, "_ZN7android13SensorService21SensorEventConnection10sendEventsEPK15sensors_event_tmPS2_"},
-        {sensor,  "_ZN7android13SensorService21SensorEventConnection10sendEventsEPK15sensors_event_tmPS2_PKNS_2wpIKS1_EE"},
-    });
-    void* enable = resolve("enableDisable", {
-        {library, "_ZN7android13SensorService21SensorEventConnection13enableDisableEiblli"},
-        {library, "_ZN7android13SensorService21SensorEventConnection13enableDisableEibllib"},
-    });
-    void* ctor = resolve("ctor", {
-        {library, "_ZN7android13SensorService21SensorEventConnectionC1ERKNS_2spIS0_EEjNS_7String8EbRKNS_8String16ES9_"},
-        {library, "_ZN7android13SensorService21SensorEventConnectionC2ERKNS_2spIS0_EEjNS_7String8EbRKNS_8String16ES9_"},
-    });
-    void* dtor = resolve("dtor", {
-        {library, "_ZN7android13SensorService21SensorEventConnectionD2Ev"},
-        {library, "_ZN7android13SensorService21SensorEventConnectionD1Ev"},
-        {library, "_ZN7android13SensorService21SensorEventConnectionD0Ev"},
-    });
+    auto resolveOne = [&](const char* role, const char* symbol) {
+        return resolve(role, {{library, symbol}, {sensor, symbol}, {ext, symbol}});
+    };
+    const auto send = abi::resolveSend(resolveOne);
+    const auto enable = abi::resolveEnable(resolveOne);
+    const auto ctor = abi::resolveConstructor(resolveOne);
+    const auto dtor = abi::resolveDestructor(resolveOne);
     createWeak = reinterpret_cast<decltype(createWeak)>(resolve("RefBase::createWeak",
         {{utils, "_ZNK7android7RefBase10createWeakEPKv"}, {library, "_ZNK7android7RefBase10createWeakEPKv"}}));
     decWeak = reinterpret_cast<decltype(decWeak)>(resolve("RefBase::decWeak",
@@ -276,10 +338,10 @@ EXPORT jboolean Java_com_vincenthzr_locationspoofer_xposed_hooks_SystemStepNativ
     shadowhook_dlclose(library); shadowhook_dlclose(utils);
     if (ext) shadowhook_dlclose(ext);
     if (sensor) shadowhook_dlclose(sensor);
-    if (!send || !enable || !ctor || !dtor || !createWeak || !decWeak || !promote || !decStrong) {
+    if (!send.address || !enable.address || !ctor.address || !dtor || !createWeak || !decWeak || !promote || !decStrong) {
         LOGI("disabled: required SensorService/RefBase ABI symbols unavailable "
              "(send=%d enable=%d ctor=%d dtor=%d weak=%d decWeak=%d promote=%d decStrong=%d)",
-             send != nullptr, enable != nullptr, ctor != nullptr, dtor != nullptr,
+             send.address != nullptr, enable.address != nullptr, ctor.address != nullptr, bool(dtor),
              createWeak != nullptr, decWeak != nullptr, promote != nullptr, decStrong != nullptr);
         return false;
     }
@@ -302,10 +364,32 @@ EXPORT jboolean Java_com_vincenthzr_locationspoofer_xposed_hooks_SystemStepNativ
         if (stub) hookStubs.push_back(stub);
         return stub && *original;
     };
-    if (!hook(dtor, reinterpret_cast<void*>(destructorHook), reinterpret_cast<void**>(&originalDestructor)) ||
-        !hook(ctor, reinterpret_cast<void*>(constructorHook), reinterpret_cast<void**>(&originalConstructor)) ||
-        !hook(send, reinterpret_cast<void*>(sendHook), reinterpret_cast<void**>(&originalSend)) ||
-        !hook(enable, reinterpret_cast<void*>(enableHook), reinterpret_cast<void**>(&originalEnable))) {
+    sendKind = send.kind;
+    enableKind = enable.kind;
+    auto installDestructors = [&] {
+        if (dtor.base) return hook(dtor.base, reinterpret_cast<void*>(destructorHook), reinterpret_cast<void**>(&originalDestructor));
+        if (!hook(dtor.complete, reinterpret_cast<void*>(destructorCompleteHook), reinterpret_cast<void**>(&originalDestructorComplete))) return false;
+        return dtor.deleting == dtor.complete ||
+            hook(dtor.deleting, reinterpret_cast<void*>(destructorDeletingHook), reinterpret_cast<void**>(&originalDestructorDeleting));
+    };
+    auto installConstructor = [&] {
+        switch (ctor.kind) {
+            case abi::ConstructorKind::C1Legacy:
+                return hook(ctor.address, reinterpret_cast<void*>(constructorHook), reinterpret_cast<void**>(&originalConstructor));
+            case abi::ConstructorKind::C1Pid:
+                return hook(ctor.address, reinterpret_cast<void*>(constructorPidHook), reinterpret_cast<void**>(&originalConstructorPid));
+            case abi::ConstructorKind::C2Legacy:
+                return hook(ctor.address, reinterpret_cast<void*>(constructorBaseHook), reinterpret_cast<void**>(&originalConstructorBase));
+            default: return false;
+        }
+    };
+    if (!installDestructors() || !installConstructor() ||
+        !(send.kind == abi::SendKind::WithFlush
+            ? hook(send.address, reinterpret_cast<void*>(sendHook), reinterpret_cast<void**>(&originalSend))
+            : hook(send.address, reinterpret_cast<void*>(sendShortHook), reinterpret_cast<void**>(&originalSendShort))) ||
+        !(enable.kind == abi::EnableKind::Plain
+            ? hook(enable.address, reinterpret_cast<void*>(enableHook), reinterpret_cast<void**>(&originalEnable))
+            : hook(enable.address, reinterpret_cast<void*>(enableExtraHook), reinterpret_cast<void**>(&originalEnableExtra)))) {
         for (auto it=hookStubs.begin(); it!=hookStubs.end();) {
             if (shadowhook_unhook(*it)==0) it=hookStubs.erase(it); else ++it;
         }
@@ -401,10 +485,10 @@ static void dispatchTick(bool on, const std::vector<jint>& uids, jlong total, co
             std::vector<ASensorEvent> scratch(events.size());
             // Non-null scratch preserves the original subscription, AppOps, first-flush,
             // sensor privacy, UID activity and back-pressure checks in sendEvents.
-            int result = originalSend(state->object, events.data(), events.size(), scratch.data(), nullptr);
+            int result = callOriginalSend(state->object, events.data(), events.size(), scratch.data(), nullptr);
             if (result == 0) { std::lock_guard<std::mutex> lock(stateMutex); emitted += events.size(); }
         }
-        // No module lock held: final release may invoke service cleanup/destruction.
+        // No stateMutex held: final release may invoke service cleanup/destruction.
         decStrong(state->base, state.get());
     }
 }

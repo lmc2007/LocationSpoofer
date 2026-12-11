@@ -246,7 +246,7 @@ fun SystemHookAppsScreen(
                         }
 
                         if (com.vincenthzr.locationspoofer.ui.BuildConfig.GLOBAL_SCHEME &&
-                            com.vincenthzr.locationspoofer.vendor.RomRules.isColorOs16(
+                            com.vincenthzr.locationspoofer.vendor.RomRules.isSupportedColorOs(
                                 com.vincenthzr.locationspoofer.vendor.VendorProfile.current)) {
                             Spacer(Modifier.height(8.dp))
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

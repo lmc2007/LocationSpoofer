@@ -1,6 +1,7 @@
 package com.vincenthzr.locationspoofer.xposed.hooks
 
 import android.os.Build
+import com.vincenthzr.locationspoofer.vendor.VendorProfile
 import com.vincenthzr.locationspoofer.xposed.LocationHooker
 import com.vincenthzr.locationspoofer.xposed.diagnostics.HookStatus
 import com.vincenthzr.locationspoofer.xposed.utils.NativeLibGuard
@@ -54,8 +55,6 @@ internal class SystemAccelHooker(
     private var nativeLoaded = false
     private var nativeReady = false
     private var nativeSkippedLogged = false
-    private var lastUidRefresh = 0L
-    private var allowedUids = IntArray(0)
 
     /** 热重载后跳过原生加载只说一次，否则每 10 秒刷一条日志 */
     private fun logNativeSkippedOnce(what: String) {
@@ -79,8 +78,8 @@ internal class SystemAccelHooker(
 
     private fun loadNative(): Boolean {
         if (nativeReady) return true
-        if (Build.VERSION.SDK_INT != 36) {
-            log("disabled: unsupported SDK ${Build.VERSION.SDK_INT}")
+        if (!SystemSensorCompatibility.supports(VendorProfile.current, Build.SUPPORTED_ABIS)) {
+            log("disabled: unsupported sensor ABI for ${VendorProfile.current}")
             return false
         }
         // 热重载保护：进程里已有一份模块原生库（上一代从旧 APK 路径映射），再 loadLibrary
@@ -114,10 +113,13 @@ internal class SystemAccelHooker(
 
     @Synchronized
     fun install(): Boolean {
-        if (Build.VERSION.SDK_INT != 36 || !Build.SUPPORTED_ABIS.contains("arm64-v8a")) return false
+        if (!SystemSensorCompatibility.supports(VendorProfile.current, Build.SUPPORTED_ABIS)) return false
         if (!started.compareAndSet(false, true)) return true
         executor.scheduleWithFixedDelay(
-            { runCatching { update() }.onFailure { log("update failed: $it") } },
+            { runCatching { update() }.onFailure {
+                if (nativeReady) runCatching { SystemAccelNative.configure(false, IntArray(0), 0.0, 165, 0L) }
+                log("update failed: $it")
+            } },
             0L, 50L, TimeUnit.MILLISECONDS)
         return true
     }
@@ -152,12 +154,7 @@ internal class SystemAccelHooker(
         }
 
         val now = System.currentTimeMillis()
-        if (now - lastUidRefresh >= 500L) {
-            allowedUids = SystemAccelNative.uids()
-                .filter { uid -> SystemHookUtils.isTargetCaller(null, null, config, uid) }
-                .toIntArray()
-            lastUidRefresh = now
-        }
+        val allowedUids = SystemSensorTargets.shared.resolve(config, SystemAccelNative.uids())
 
         val enabled = config.optBoolean("active", false) &&
             config.optBoolean("enable_step_simulation", true)

@@ -831,6 +831,7 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
     // =========================================================================
     // 6. GNSS 卫星与 NMEA 拦截与注册 (registerGnssStatusCallback / registerGnssNmeaCallback)
     // =========================================================================
+    if (!VendorRegistry.active.usesFrameworkGnssDelivery) {
     val registerGnssMethods = arrayOf("registerGnssStatusCallback", "addGpsStatusListener")
     for (mName in registerGnssMethods) {
         try {
@@ -973,6 +974,8 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }
         } catch (_: Throwable) {}
+    }
+
     }
 
     try {
