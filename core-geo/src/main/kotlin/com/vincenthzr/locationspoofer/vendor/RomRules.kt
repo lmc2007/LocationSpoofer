@@ -16,6 +16,10 @@ object RomRules {
 
     fun isColorOs17(profile: VendorProfile): Boolean = isColorOsVersion(profile, 17, 37)
 
+    /** Shared version gate for ColorOS global settings and native sensor eligibility. */
+    fun isSupportedColorOs(profile: VendorProfile): Boolean =
+        isColorOs16(profile) || isColorOs17(profile)
+
     private fun isColorOsVersion(profile: VendorProfile, romMajor: Int, sdk: Int): Boolean {
         val version = profile.prop("ro.build.version.oplusrom")
             .ifBlank { profile.prop("ro.build.version.opporom") }

@@ -203,3 +203,15 @@ ColorOS17 复用既有定位组件，以诊断标签区分版本；只替换每�
 最终收尾复查中，三进程远程配置通道通过，环境数据刷新回归30项通过，9项Python检查通过，global/scoped/androidTest重新构建成功。测试前保存的配置已恢复，当前active=false、native_sensor_enabled=false，system_server仍为PID27040。
 
 交付APK从手机当前安装文件回读，完整哈希与上述真机结果一致。重新构建会打包更新后的适配进度文档，逐项ZIP比较确认当次仅 `assets/ADAPTATION_PROGRESS.md` 不同，DEX与原生库内容一致。`delivery-manifest.json`记录交付APK、重新构建产物和验证日志，`reviewed-build-manifest.json`保留先前构建记录。
+
+## 原生传感器设置入口修复（2026-12-11）
+
+用户通过应用录制步态并启动路线后发现加速度没有变化。检查发现步态v2已保存且启用，但原生开关未写入偏好，发布配置中的 `native_sensor_enabled=false`。设置页仍仅在ColorOS16显示原生开关，之前的探针直接发布启用配置，遗漏了用户正常入口。
+
+设置页与原生后端现共用 `RomRules.isSupportedColorOs`，支持ColorOS16/API36和ColorOS17/API37。默认关闭语义继续由现有设置控制。版本矩阵回归先复现ColorOS17断言失败，修复后231项JVM测试通过，global/scoped/androidTest构建成功。
+
+修复APK已更新到手机，SHA256为 `22a38e9e4123038d7668b70c2cc5ee482d671daf0c29dd67be149603c6378abc`，与安装文件哈希一致。安装后连接短暂断开，恢复时已进入新内核启动实例，system_server PID3754首次加载且无部署错误，安装前后步态数据哈希一致。此次检查没有采集足够的启动原因证据。
+
+用户已从界面启用原生模拟并启动120点路线，实际发布配置为原生开启、全局目标、路线模式。先使用同一录制模板完成15秒独立回放，再直接订阅用户正在运行的路线15秒，实际路线采样使用用户发布的配置。实际路线采样得到319个加速度样本、240个陀螺仪样本，加速度最大轴跨度56.53m/s²，陀螺仪7.63rad/s，41个步事件与累计计步时间戳配对，注销后零回调。原生日志确认 `templates[accel=1 gyro=1]`，PID3754持续稳定，报告无部署错误。测试工具自己的订阅已注销，用户路线保持运行。证据位于本地 `user-gait-issue/ui-gate-fix-checks.json`。
+
+本轮修复版APK保存于 `app/build/outputs/apk/global/debug/app-global-arm64-v8a-coloros17-settings-fixed.apk`。
