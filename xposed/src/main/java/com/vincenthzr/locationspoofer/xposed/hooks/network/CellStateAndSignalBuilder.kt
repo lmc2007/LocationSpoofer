@@ -193,100 +193,8 @@ internal fun LocationHooker.constructCellIdentityByType(
     mnc: Int, mncStr: String,
     tacOrLac: Int, ciOrCid: Int, pci: Int
 ): Any {
-    val ctors = clazz.declaredConstructors.onEach { it.isAccessible = true }
-
-    // 按参数个数匹配构造器，调用失败则返回 null
-    fun tryNewInstance(vararg args: Any?): Any? = ctors
-        .firstOrNull { it.parameterCount == args.size }
-        ?.runCatching { newInstance(*args) }
-        ?.getOrNull()
-
-    // 阶段一：尝试各版本有参构造器
-    val identity: Any? = when (type) {
-        "LTE" -> {
-            // Android 9 / API 28: (int mcc, int mnc, int ci, int pci, int tac) — 5 参数
-            tryNewInstance(mcc, mnc, ciOrCid, pci, tacOrLac)
-            // Android 10 / API 29: (int ci, int pci, int tac, int earfcn, int bandwidth, String mcc, String mnc, String alphaLong, String alphaShort) — 9 参数
-                ?: tryNewInstance(ciOrCid, pci, tacOrLac, 0, 0, mccStr, mncStr, "", "")
-                // Android 11+ / API 30+: (int ci, int pci, int tac, int earfcn, int[] bands, int bandwidth, String mcc, String mnc, String alphaLong, String alphaShort, Collection, ClosedSubscriberGroupInfo) — 12 参数
-                ?: tryNewInstance(
-                    ciOrCid,
-                    pci,
-                    tacOrLac,
-                    0,
-                    IntArray(0),
-                    0,
-                    mccStr,
-                    mncStr,
-                    "",
-                    "",
-                    emptyList<Any>(),
-                    null
-                )
-        }
-
-        "GSM" -> {
-            // Android 9 / API 28: (int mcc, int mnc, int lac, int cid) — 4 参数
-            tryNewInstance(mcc, mnc, tacOrLac, ciOrCid)
-            // Android 9 / API 28: (int mcc, int mnc, int lac, int cid, int arfcn, int bsic) — 6 参数
-                ?: tryNewInstance(mcc, mnc, tacOrLac, ciOrCid, 0, 0)
-                // Android 10 / API 29: (int lac, int cid, int arfcn, int bsic, String mcc, String mnc, String alphaLong, String alphaShort) — 8 参数
-                ?: tryNewInstance(tacOrLac, ciOrCid, 0, 0, mccStr, mncStr, "", "")
-                // Android 11+ / API 30+: 10 参数
-                ?: tryNewInstance(
-                    tacOrLac,
-                    ciOrCid,
-                    0,
-                    0,
-                    mccStr,
-                    mncStr,
-                    "",
-                    "",
-                    emptyList<Any>(),
-                    null
-                )
-        }
-
-        "WCDMA", "UMTS" -> {
-            // Android 9: (int mcc, int mnc, int lac, int cid, int psc, int uarfcn) — 6 参数
-            tryNewInstance(mcc, mnc, tacOrLac, ciOrCid, pci, 0)
-            // Android 10: (int lac, int cid, int psc, int uarfcn, String mcc, String mnc, String alphaLong, String alphaShort) — 8 参数
-                ?: tryNewInstance(tacOrLac, ciOrCid, pci, 0, mccStr, mncStr, "", "")
-                // Android 11+: 10 参数
-                ?: tryNewInstance(
-                    tacOrLac,
-                    ciOrCid,
-                    pci,
-                    0,
-                    mccStr,
-                    mncStr,
-                    "",
-                    "",
-                    emptyList<Any>(),
-                    null
-                )
-        }
-
-        "NR" -> {
-            // Android 10: (int pci, int tac, int nrArfcn, String mcc, String mnc, long nci, String alphaLong, String alphaShort) — 8 参数
-            tryNewInstance(pci, tacOrLac, 0, mccStr, mncStr, ciOrCid.toLong(), "", "")
-            // Android 11+: (int pci, int tac, int nrArfcn, int[] bands, String mcc, String mnc, long nci, String alphaLong, String alphaShort, Collection additionalPlmns) — 10 参数
-                ?: tryNewInstance(
-                    pci,
-                    tacOrLac,
-                    0,
-                    IntArray(0),
-                    mccStr,
-                    mncStr,
-                    ciOrCid.toLong(),
-                    "",
-                    "",
-                    emptyList<Any>()
-                )
-        }
-
-        else -> null
-    }
+    val identity = constructCompatibleCellIdentity(type, clazz, mcc, mccStr, mnc, mncStr,
+        tacOrLac, ciOrCid, pci)
 
     val arraySetClass = XposedHelpers.findClassIfExists("android.util.ArraySet", clazz.classLoader)
     val emptyPlmnSet: Any = if (arraySetClass != null) {
@@ -444,7 +352,7 @@ internal fun LocationHooker.constructCellIdentityByType(
     }
 
     // 阶段三：最小参数构造器 + 安全默认值填充（绝对保底）
-    val minCtor = ctors.minByOrNull { it.parameterCount }
+    val minCtor = clazz.declaredConstructors.onEach { it.isAccessible = true }.minByOrNull { it.parameterCount }
         ?: throw IllegalStateException("No constructors for ${clazz.name}")
     val safeArgs = minCtor.parameterTypes.map { t ->
         when {

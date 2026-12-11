@@ -55,6 +55,8 @@ abstract class SystemVersionVendor(
 
     override val usesFrameworkLocationDelivery: Boolean get() = parent.usesFrameworkLocationDelivery
 
+    override val usesFrameworkGnssDelivery: Boolean get() = parent.usesFrameworkGnssDelivery
+
     override val requiresVirtualLocationOptIn: Boolean get() = parent.requiresVirtualLocationOptIn
 
     override val family: RomFamily get() = parent.family

@@ -5,6 +5,18 @@ import org.junit.Test
 
 class RomRulesTest {
 
+    @Test
+    fun `ColorOS private adapters require the matching ROM and Android generations`() {
+        for (key in listOf("ro.build.version.oplusrom", "ro.build.version.opporom")) {
+            for (rom in 16..18) for (sdk in 36..38) {
+                val p = VendorProfile("OnePlus", "OnePlus", "PKR110", "OP60EBL1", sdk,
+                    "17", mapOf(key to "V$rom.0.0"))
+                assertEquals("$key ROM$rom API$sdk", rom == 16 && sdk == 36, RomRules.isColorOs16(p))
+                assertEquals("$key ROM$rom API$sdk", rom == 17 && sdk == 37, RomRules.isColorOs17(p))
+            }
+        }
+    }
+
     private fun profile(manufacturer: String, brand: String = manufacturer, release: String = "15", prop: Pair<String, String>? = null) =
         VendorProfile(manufacturer, brand, "model", "device", 35, release, listOfNotNull(prop).toMap())
 

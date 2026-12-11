@@ -1,6 +1,8 @@
 package com.vincenthzr.locationspoofer
 
 import android.app.Instrumentation
+import android.content.Intent
+import android.os.PowerManager
 import android.os.Bundle
 import com.vincenthzr.locationspoofer.utils.FrameworkConfigChannel
 import com.vincenthzr.locationspoofer.utils.XposedModuleStatus
@@ -52,7 +54,13 @@ internal fun Instrumentation.verifyModuleRuntime(): Bundle {
 /** Exercises actual API 102 generation replacement, preserving scope and simulation payload. */
 internal fun Instrumentation.verifyModuleHotReload(): Bundle {
     val output = Bundle()
+    var foreground: android.app.Activity? = null
+    val wake = targetContext.getSystemService(PowerManager::class.java)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LocationSpoofer:HotReloadRegression")
     try {
+        foreground = startActivitySync(Intent(targetContext, DiagnosticActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        wake.acquire(180_000L)
         runBlocking {
             val service = moduleService()
             check(BuildConfig.GLOBAL_SCHEME && service.apiVersion >= 102)
@@ -135,6 +143,9 @@ internal fun Instrumentation.verifyModuleHotReload(): Bundle {
         output.putString("result", "PASS")
     } catch (error: Throwable) {
         output.putString("result", "FAIL: ${error.stackTraceToString()}")
+    } finally {
+        if (wake.isHeld) wake.release()
+        foreground?.let { activity -> runOnMainSync { activity.finish() } }
     }
     return output
 }

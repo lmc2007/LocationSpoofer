@@ -11,10 +11,16 @@ package com.vincenthzr.locationspoofer.vendor
 object RomRules {
     /** ColorOS 16 真机属性为 V16.0.0；同时限定 Android API，避免跨版本套用私有接口。 */
     fun isColorOs16(profile: VendorProfile): Boolean {
+        return isColorOsVersion(profile, 16, 36)
+    }
+
+    fun isColorOs17(profile: VendorProfile): Boolean = isColorOsVersion(profile, 17, 37)
+
+    private fun isColorOsVersion(profile: VendorProfile, romMajor: Int, sdk: Int): Boolean {
         val version = profile.prop("ro.build.version.oplusrom")
             .ifBlank { profile.prop("ro.build.version.opporom") }
         val major = version.dropWhile { !it.isDigit() }.takeWhile { it.isDigit() }.toIntOrNull()
-        return profile.family == RomFamily.COLOROS && profile.sdkInt == 36 && major == 16
+        return profile.family == RomFamily.COLOROS && profile.sdkInt == sdk && major == romMajor
     }
 
 

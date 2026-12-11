@@ -16,7 +16,8 @@ import java.util.TimerTask
 /** 只补充定位关闭时的可用性判断，不替换通用定位、GNSS、环境数据 Hook。 */
 internal class ColorOs16LocationAvailability(
     private val module: LocationHooker,
-    private val loader: ClassLoader
+    private val loader: ClassLoader,
+    private val diagnosticLabel: String = "ColorOS16"
 ) : AutoCloseable {
     private val handles = mutableListOf<XposedInterface.HookHandle>()
     private val query = ThreadLocal<Boolean>()
@@ -88,7 +89,7 @@ internal class ColorOs16LocationAvailability(
                     Criteria::class.java, Boolean::class.javaPrimitiveType!!))
             }
             var lastKey: String? = null
-            timer = Timer("LocationSpoofer-ColorOS16Availability", true).apply {
+            timer = Timer("LocationSpoofer-${diagnosticLabel}Availability", true).apply {
                 schedule(object : TimerTask() {
                     override fun run() {
                         if (!live) return
@@ -99,12 +100,12 @@ internal class ColorOs16LocationAvailability(
                                 invalidateMethod.invoke(null)
                                 lastKey = key
                             }
-                        }.onFailure { HookStatus.error("ColorOS16 availability cache", it) }
+                        }.onFailure { HookStatus.error("$diagnosticLabel availability cache", it) }
                     }
                 }, 0L, 1000L)
             }
         } catch (error: Throwable) {
-            HookStatus.error("ColorOS16 availability", error)
+            HookStatus.error("$diagnosticLabel availability", error)
             close()
         }
     }
@@ -114,7 +115,7 @@ internal class ColorOs16LocationAvailability(
         timer?.cancel()
         timer = null
         handles.asReversed().forEach { handle ->
-            runCatching { handle.unhook() }.onFailure { HookStatus.error("ColorOS16 unhook", it) }
+            runCatching { handle.unhook() }.onFailure { HookStatus.error("$diagnosticLabel unhook", it) }
         }
         handles.clear()
         query.remove()

@@ -2,6 +2,9 @@ package com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.versions
 
 import com.vincenthzr.locationspoofer.xposed.hooks.getCurrentSpoofedMotion
 import android.location.Location
+import android.location.GnssStatus
+import com.vincenthzr.locationspoofer.xposed.hooks.GnssFastMockEngine
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.VendorRegistry
 import com.vincenthzr.locationspoofer.xposed.LocationHooker
 import com.vincenthzr.locationspoofer.xposed.hooks.SystemHookUtils
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemClassLocator
@@ -30,7 +33,8 @@ import java.util.function.Predicate
  */
 internal class ColorOs16LocationDelivery(
     private val module: LocationHooker,
-    private val loader: ClassLoader
+    private val loader: ClassLoader,
+    private val diagnosticLabel: String = "ColorOS16"
 ) : AutoCloseable {
     private val managers = Collections.synchronizedSet(
         Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
@@ -163,7 +167,7 @@ internal class ColorOs16LocationDelivery(
             check(module.deoptimize(getLast)) { "Unable to deoptimize getLastLocation" }
 
             enabled = true
-            timer = Timer("LocationSpoofer-ColorOS16", true).apply {
+            timer = Timer("LocationSpoofer-$diagnosticLabel", true).apply {
                 schedule(object : TimerTask() {
                     override fun run() {
                         if (enabled) guarded("heartbeat") { tick() }
@@ -172,9 +176,9 @@ internal class ColorOs16LocationDelivery(
             }
             return true
         } catch (error: Throwable) {
-            HookStatus.error("ColorOS16 location delivery", error)
+            HookStatus.error("$diagnosticLabel location delivery", error)
             close()
-            XposedBridge.log("[ColorOS16] Adapter disabled: incompatible framework or hook failure: $error")
+            XposedBridge.log("[$diagnosticLabel] Adapter disabled: incompatible framework or hook failure: $error")
             return false
         }
     }
@@ -275,7 +279,7 @@ internal class ColorOs16LocationDelivery(
         if (now - lastAltitudeLogAt < 10_000L) return
         lastAltitudeLogAt = now
         XposedBridge.log(
-            "[ColorOS16] altitude=%.1fm base=%.1fm variation=%.1fm".format(
+            "[$diagnosticLabel] altitude=%.1fm base=%.1fm variation=%.1fm".format(
                 java.util.Locale.US,
                 altitude,
                 config.optDouble("altitude", 25.0),
@@ -286,11 +290,17 @@ internal class ColorOs16LocationDelivery(
 
     private fun applySatelliteExtras(location: Location, config: JSONObject) {
         val satellites = config.optInt("satellite_count", 20).coerceIn(4, 32)
+        val used = if (VendorRegistry.active.usesFrameworkGnssDelivery) {
+            val snapshot = GnssFastMockEngine.getOrCreateSpoofedGnssStatus(loader, satellites,
+                config.optBoolean("enable_jitter", true), null) as? GnssStatus
+            snapshot?.let { status -> (0 until status.satelliteCount).count { status.usedInFix(it) } }
+                ?: satellites.coerceAtMost(12)
+        } else satellites.coerceAtMost(12)
         location.extras = android.os.Bundle(location.extras ?: android.os.Bundle()).apply {
             putInt("satellites", satellites)
             putInt("satellites_in_view", satellites)
             putInt("satellites_visible", satellites)
-            putInt("satellites_used_in_fix", satellites.coerceAtMost(12))
+            putInt("satellites_used_in_fix", used)
         }
     }
 
@@ -306,7 +316,7 @@ internal class ColorOs16LocationDelivery(
     private fun <T> guarded(operation: String, block: () -> T): T? = try {
         block()
     } catch (error: Throwable) {
-        XposedBridge.logOpenCellIdEvery("ColorOS16-$operation", "$operation failed: $error", 10000L)
+        XposedBridge.logOpenCellIdEvery("$diagnosticLabel-$operation", "$operation failed: $error", 10000L)
         null
     }
 

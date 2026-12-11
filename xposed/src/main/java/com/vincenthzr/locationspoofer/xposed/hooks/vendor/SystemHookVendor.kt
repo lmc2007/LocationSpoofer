@@ -29,6 +29,9 @@ interface SystemHookVendor {
 
     val usesFrameworkLocationDelivery: Boolean get() = false
 
+    /** GNSS and NMEA are delivered through authorized framework registrations. */
+    val usesFrameworkGnssDelivery: Boolean get() = false
+
     val requiresVirtualLocationOptIn: Boolean get() = false
 
 

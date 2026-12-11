@@ -212,12 +212,16 @@ object SystemHookUtils {
      * @param explicitPackage 方法参数中显式传入的包名（如 callingPackage），若没有可传 null
      * @param config 当前全局配置 JSON
      * @param overrideUid 可选的调用方真实 UID（如来自 CallerIdentity），解决 clearCallingIdentity 后的 UID 漂移
+     * @param resolvedPackages 系统工作线程已获取的该 UID 包名集合，缺省时通过 PackageManager 查询
+     * @param logMatches 是否记录命中日志，批量传感器策略刷新时关闭以控制日志量
      */
     fun isTargetCaller(
         serviceInstance: Any?,
         explicitPackage: String?,
         config: JSONObject,
-        overrideUid: Int? = null
+        overrideUid: Int? = null,
+        resolvedPackages: Set<String>? = null,
+        logMatches: Boolean = true
     ): Boolean {
         if (!config.optBoolean("active", false)) return false
 
@@ -239,7 +243,7 @@ object SystemHookUtils {
             return false
         }
 
-        val callingPackages = resolveCallingPackages(serviceInstance, uid)
+        val callingPackages = resolvedPackages ?: resolveCallingPackages(serviceInstance, uid)
         if (callingPackages.any { it.substringBefore(":") == "com.vincenthzr.locationspoofer" }) {
             return false
         }
@@ -253,12 +257,12 @@ object SystemHookUtils {
         if (isGlobalMode) {
             if (uid >= 10000) {
                 if (cleanPkg != null && !EXEMPT_PACKAGES.contains(cleanPkg)) {
-                    XposedBridge.log("[SysHook] GlobalMode match: explicitPkg=$explicitPackage (cleanPkg=$cleanPkg, uid=$uid)")
+                    if (logMatches) XposedBridge.log("[SysHook] GlobalMode match: explicitPkg=$explicitPackage (cleanPkg=$cleanPkg, uid=$uid)")
                     return true
                 }
                 val nonExempt = callingPackages.filter { !EXEMPT_PACKAGES.contains(it.substringBefore(":")) }
                 if (nonExempt.isNotEmpty()) {
-                    XposedBridge.log("[SysHook] GlobalMode match: callingPkgs=$nonExempt (uid=$uid)")
+                    if (logMatches) XposedBridge.log("[SysHook] GlobalMode match: callingPkgs=$nonExempt (uid=$uid)")
                     return true
                 }
             }
@@ -270,12 +274,12 @@ object SystemHookUtils {
         if (targetPackages.isEmpty()) return false
 
         if (cleanPkg != null && targetPackages.contains(cleanPkg)) {
-            logWhitelistMatch("clean:$uid:$cleanPkg", "[SysHook] Whitelist match: cleanPkg=$cleanPkg (explicitPkg=$explicitPackage, uid=$uid)")
+            if (logMatches) logWhitelistMatch("clean:$uid:$cleanPkg", "[SysHook] Whitelist match: cleanPkg=$cleanPkg (explicitPkg=$explicitPackage, uid=$uid)")
             return true
         }
 
         if (explicitPackage != null && targetPackages.contains(explicitPackage)) {
-            logWhitelistMatch("exp:$explicitPackage", "[SysHook] Whitelist match: explicitPkg=$explicitPackage (uid=$uid)")
+            if (logMatches) logWhitelistMatch("exp:$explicitPackage", "[SysHook] Whitelist match: explicitPkg=$explicitPackage (uid=$uid)")
             return true
         }
 
@@ -283,7 +287,7 @@ object SystemHookUtils {
             targetPackages.contains(pkg) || targetPackages.contains(pkg.substringBefore(":"))
         }
         if (matched.isNotEmpty()) {
-            logWhitelistMatch("call:${matched.first()}", "[SysHook] Whitelist match: callingPkgs=$matched (uid=$uid)")
+            if (logMatches) logWhitelistMatch("call:${matched.first()}", "[SysHook] Whitelist match: callingPkgs=$matched (uid=$uid)")
             return true
         }
 

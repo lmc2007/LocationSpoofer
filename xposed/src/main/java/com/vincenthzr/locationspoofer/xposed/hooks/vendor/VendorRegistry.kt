@@ -52,6 +52,7 @@ object VendorRegistry {
     internal val ALL: List<SystemHookVendor> = listOf(
         SystemVersionVendorTemplate, // 默认不生效的系统版本级适配器模板，见其类注释
         com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.versions.ColorOs16Vendor,
+        com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.versions.ColorOs17Vendor,
         HyperOsVendor,
         ColorOsVendor,
         OneUiVendor,
@@ -94,7 +95,7 @@ object VendorRegistry {
     internal fun select(profile: VendorProfile, overrideId: String?): SystemHookVendor {
         if (!overrideId.isNullOrBlank() && overrideId != VendorScheme.AUTO.id) {
             val manual = ALL.find { it.id == overrideId }
-            if (manual != null) {
+            if (manual != null && (manual !is SystemVersionVendor || manual.matches(profile))) {
                 XposedBridge.log("[Vendor] 命中手动覆盖：$overrideId")
                 // 手动选择厂商后仍允许命中该厂商的版本适配，避免界面显示 ColorOS 却绕过 16 适配。
                 return ALL.filterIsInstance<SystemVersionVendor>()
