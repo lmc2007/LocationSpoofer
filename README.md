@@ -1,4 +1,4 @@
-本仓库仅适配更新work/pkr110-native 一加ace5pro全局模拟分支
+本仓库仅适配更新work/pkr110-native 一加全局模拟分支
 
 
 
